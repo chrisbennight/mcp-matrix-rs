@@ -6,6 +6,11 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Changed
+
+- Every merge to `main` that changes the image publishes it as `sha-<commit>`. Version
+  tags name that published image instead of building another one.
+
 ## [0.4.1] - 2026-08-14
 
 ### Fixed
