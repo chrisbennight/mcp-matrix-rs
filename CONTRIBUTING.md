@@ -28,6 +28,7 @@ CI selects checks from the changed inputs. Rust tests do not build an image;
 runtime and image packaging changes build and smoke the image after source
 checks pass. Markdown skips those costly steps. Manual runs select all checks,
 and unavailable Git history fails selection. The existing `rust` and `build`
-jobs run together; the duplicate main-push validation is removed. Version-tag
-releases run format, Clippy and tests before building and smoking the image,
-then publish that same image.
+jobs run together. A push to `main` that changes the image runs format, Clippy and
+tests, builds and smokes the image, then publishes that same image as
+`sha-<commit>`. A version tag adds its version to the image already published for
+the tagged commit and does not rebuild it.
