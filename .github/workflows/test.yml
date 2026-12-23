@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 30
     env:
       # renovate: datasource=github-tags depName=rust-lang/rustup
-      RUSTUP_INIT_VERSION: "1.29.0"
+      RUSTUP_INIT_VERSION: "1.29.4"
       RUSTUP_INIT_SHA256: "4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10"
       CARGO_TERM_COLOR: always
     steps:
