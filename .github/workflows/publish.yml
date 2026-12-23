@@ -1,8 +1,8 @@
 name: publish
 
-# Every merge to main that changes the image publishes it as sha-<commit>. Runs have no
-# concurrency group, because GitHub cancels a waiting run when a newer one joins its group.
-# A manual run retries a publication that failed.
+# Every merge to main that changes the image publishes it as sha-<commit>. Runs for
+# different commits never wait for or cancel each other. Runs for one commit take turns, so that
+# it gets one image. A manual run on main publishes the newest commit.
 on:
   push:
     branches: [main]
@@ -22,6 +22,10 @@ permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: false
+
 jobs:
   publish:
     if: github.ref == 'refs/heads/main'
@@ -31,6 +35,10 @@ jobs:
       RUSTUP_INIT_VERSION: "1.29.0"
       RUSTUP_INIT_SHA256: "4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10"
     steps:
+      # GitHub ignores case when its conditions compare a branch name, so check the exact name.
+      - name: Require the main branch
+        run: test "$GITHUB_REF" = refs/heads/main
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
