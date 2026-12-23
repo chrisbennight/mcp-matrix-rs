@@ -14,7 +14,8 @@ on:
       - "Cargo.toml"
       - "Dockerfile"
       - "crates/**"
-      - "rust-toolchain.toml"
+      - "!crates/*/tests/**"
+      - "rust-toolchain*"
   workflow_dispatch:
 
 permissions:
