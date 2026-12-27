@@ -146,7 +146,8 @@ already expects an upstream to do.
 Some gateways cannot push native files. For them the optional S3 route accepts
 the cost of a storage credential and outbound client confined to an operator's
 private store. A random key and verified subject must match a live ticket
-before any read. Both paths use the same capacity limit, byte checks and decoder.
+before any read. Both paths share local staging limits, byte checks and decoder.
+The store enforces its own capacity and object expiry independently.
 
 The cost is that the plane only works where this server is reachable at a hostname an
 intermediary can dial — which means it is unavailable under `--stdio`, and that

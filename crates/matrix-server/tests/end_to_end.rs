@@ -367,24 +367,30 @@ impl WireServer {
 
 #[tokio::test]
 async fn s3_submission_requires_the_issuing_subject_and_verified_bytes() -> anyhow::Result<()> {
+    use axum::extract::Path;
     use axum::{body::Bytes, routing::put};
     use serde_json::json;
     use sha2::Digest;
-    let bytes = std::sync::Arc::new(std::sync::Mutex::new(Bytes::new()));
+    let bytes = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let put_bytes = bytes.clone();
     let store = WireServer::serve(
         axum::Router::new().route(
             "/media/in/{key}",
-            put(move |data: Bytes| async move {
-                *put_bytes.lock().unwrap() = data;
+            put(move |Path(key): Path<String>, data: Bytes| async move {
+                put_bytes.lock().unwrap().insert(key, data);
             })
-            .get(move || async move {
+            .get(move |Path(key): Path<String>| async move {
                 (
                     [
                         ("etag", "\"fixture\""),
                         ("last-modified", "Wed, 23 Dec 2026 12:00:00 GMT"),
                     ],
-                    bytes.lock().unwrap().clone(),
+                    bytes
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .expect("GET must use the uploaded key")
+                        .clone(),
                 )
             }),
         ),
@@ -456,29 +462,30 @@ async fn s3_submission_requires_the_issuing_subject_and_verified_bytes() -> anyh
     let payload = vec![1u8; 32768];
     let hash = format!("{:x}", sha2::Sha256::digest(&payload));
     let prepare = async |hash: &str| {
-        a.call_tool(
-            "prepare_upload",
-            json!({"size":payload.len(),"sha256":hash}),
-        )
-        .await["result"]["structuredContent"]
-            .clone()
+        let grant = a
+            .call_tool(
+                "prepare_upload",
+                json!({"size":payload.len(),"sha256":hash}),
+            )
+            .await["result"]["structuredContent"]
+            .clone();
+        server
+            .client
+            .put(grant["upload"]["url"].as_str().unwrap())
+            .body(payload.clone())
+            .send()
+            .await
+            .map_err(|e| e.without_url())?
+            .error_for_status()
+            .map_err(|e| e.without_url())?;
+        Ok::<_, reqwest::Error>(grant["file"].clone())
     };
     let submit = async |client: &WireServer, file: &serde_json::Value| {
         client
             .call_tool("matrix_submit_asset", json!({"source":file}))
             .await
     };
-    let grant = prepare(&hash).await;
-    let file = &grant["file"];
-    server
-        .client
-        .put(grant["upload"]["url"].as_str().unwrap())
-        .body(payload.clone())
-        .send()
-        .await
-        .map_err(|e| e.without_url())?
-        .error_for_status()
-        .map_err(|e| e.without_url())?;
+    let file = &prepare(&hash).await?;
     for refused in [
         submit(&b, file).await,
         submit(&a, &json!("s3://media/in/unrelated")).await,
@@ -490,12 +497,10 @@ async fn s3_submission_requires_the_issuing_subject_and_verified_bytes() -> anyh
         tool_payload(&submit(&a, file).await)["source_bytes"],
         payload.len()
     );
-    for denied in [
-        submit(&a, file).await,
-        submit(&a, &prepare(&"0".repeat(64)).await["file"]).await,
-    ] {
-        assert!(denied["error"].is_object() || denied["result"]["isError"] == true);
-    }
+    let replay = submit(&a, file).await;
+    assert!(replay["error"].is_object() || replay["result"]["isError"] == true);
+    let mismatch = submit(&a, &prepare(&"0".repeat(64)).await?).await;
+    assert!(mismatch.to_string().contains("matrix_file_digest_mismatch"));
     std::fs::remove_dir_all(scratch)?;
     Ok(())
 }

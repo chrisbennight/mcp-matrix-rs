@@ -145,7 +145,7 @@ impl Storage {
             .client
             .signed_url(Method::PUT, &Key::from(key.clone()), ttl)
             .await
-            .map_err(|_| FileError::UnknownTicket)?;
+            .map_err(|_| FileError::Staging("could not sign S3 upload".into()))?;
         Ok(
             json!({"file":{"uri":format!("s3://{}/{key}",self.bucket),"bucket":self.bucket,"key":key,
             "size":upload.size,"sha256":upload.sha256,"mimeType":params.mime_type},
@@ -169,8 +169,10 @@ impl Storage {
                 .client
                 .get(&Key::from(format!("in/{id}")))
                 .await
-                .map_err(|_| FileError::UnknownTicket)?;
-            plane.stream_into(&ticket, object.into_stream()).await
+                .map_err(|_| FileError::Staging("could not read S3 upload".into()))?;
+            use futures_util::TryStreamExt;
+            let chunks = object.into_stream().map_err(|_| "S3 stream interrupted");
+            plane.stream_into(&ticket, chunks).await
         })
         .await
         .map_err(|_| FileError::Expired)??;
