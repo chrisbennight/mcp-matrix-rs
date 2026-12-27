@@ -145,7 +145,11 @@ impl Storage {
             .client
             .signed_url(Method::PUT, &Key::from(key.clone()), ttl)
             .await
-            .map_err(|_| FileError::Staging("could not sign S3 upload".into()))?;
+            .map_err(|_| {
+                // No grant was issued. Retire the unused ticket unless it already expired.
+                drop(plane.claim(&id, Authority::Subject(subject.0)));
+                FileError::Staging("could not sign S3 upload".into())
+            })?;
         Ok(
             json!({"file":{"uri":format!("s3://{}/{key}",self.bucket),"bucket":self.bucket,"key":key,
             "size":upload.size,"sha256":upload.sha256,"mimeType":params.mime_type},

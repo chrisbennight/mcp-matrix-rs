@@ -111,7 +111,8 @@ authentication, and the operator still owns that boundary.
 ## Network requirements
 
 The server initiates HTTP requests to WLED and sends UDP DDP packets to the configured
-panel. Restrict its egress to that device where the deployment platform supports it.
+panel. Restrict egress to that device and, when S3 uploads are enabled, HTTPS
+to the configured storage origin.
 Keep WLED's realtime timeout enabled so an interrupted server returns the panel to its
 ambient behavior instead of freezing the last frame.
 
