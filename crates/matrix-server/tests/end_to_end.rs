@@ -443,6 +443,7 @@ async fn s3_submission_requires_the_issuing_subject_and_verified_bytes() -> anyh
         server
             .client
             .post(format!("{}/mcp/agw", server.base))
+            .bearer_auth("fixture")
             .send()
             .await?
             .status(),

@@ -167,7 +167,9 @@ impl Storage {
             .strip_prefix(&format!("s3://{}/in/", self.bucket))
             .ok_or(FileError::UnknownTicket)?;
         // A claim checks owner and expiry and consumes the ticket before any I/O.
-        let (ticket, _slot) = plane.claim(id, Authority::Subject(subject.0))?;
+        let (ticket, _slot) = plane
+            .claim(id, Authority::Subject(subject.0))
+            .map_err(|_| FileError::UnknownTicket)?;
         tokio::time::timeout(plane.config.ttl, async {
             let object = self
                 .client
