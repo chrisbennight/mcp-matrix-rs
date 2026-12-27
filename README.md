@@ -102,8 +102,8 @@ transport, and the origin should be the one `/mcp` is already served on. See
 [configuration](docs/configuration.md#the-transfer-plane) and
 [deployment](docs/deployment.md#file-staging).
 
-This server never fetches a destination a caller named, whether or not the plane is
-configured.
+Gateways without native file support can use the optional [S3 upload endpoint](docs/configuration.md#s3-uploads).
+This server never fetches a destination a caller named.
 
 ## Status and non-goals
 
@@ -128,7 +128,7 @@ Connect an MCP client to `http://127.0.0.1:8080/mcp`, then call
 `matrix_describe_device` before displaying content. The example publishes the service
 on loopback only.
 
-The server has no built-in authentication. Do not expose it directly to the internet
+The default endpoint has no built-in authentication. Do not expose it directly to the internet
 or an untrusted LAN. See [Deployment and security](docs/deployment.md) before changing
 the listener or published-port address.
 

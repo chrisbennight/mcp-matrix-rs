@@ -25,6 +25,7 @@ rmcp = { version = "3", default-features = false, features = [
     "transport-io",
 ] }
 axum = "0.8"
+object_store = { version = "0.14.3", default-features = false, features = ["aws"] }
 # Used only by the --healthcheck self-probe (a plain loopback GET).
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 tokio = { version = "1", features = ["full"] }

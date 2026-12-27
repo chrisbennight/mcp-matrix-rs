@@ -80,6 +80,28 @@ Raising this weakens the bound it provides, so raise it to what the host needs r
 than to an arbitrarily large number. Limiting the CPUs the container can see is the other
 lever, and it lowers the requirement, but it also costs decode throughput.
 
+## S3 uploads
+
+For HTTP clients without native file support, enable the transfer plane below
+and set `MATRIX_S3_ENDPOINT` to a trusted HTTPS origin. Set `MATRIX_S3_REGION`
+and `MATRIX_S3_BUCKET` for path-style access. Inject `MATRIX_S3_CREDENTIALS_JSON`
+with `accessKeyId` and `secretAccessKey` for a dedicated private bucket with
+read and write access. Configure object expiry and upload limits at the store.
+
+Route `/mcp/agw` only through a trusted gateway. It must replace Authorization
+with its dedicated `MATRIX_AGW_BEARER`, remove `X-MCP-Identity` and overwrite
+`X-Forwarded-User` with a single verified subject from one issuer. Keep
+`/mcp` private. Playback and stored assets remain shared.
+
+Call `prepare_upload` with byte `size`, lowercase hexadecimal `sha256` and optional
+`mimeType`. A trusted client reads `structuredContent.upload` privately and sends
+the bytes with the returned PUT URL and headers. Keep grants out of transcripts.
+Pass `structuredContent.file` as `source` to `matrix_submit_asset`. Only its
+issuing subject can submit the reference. An attempt consumes it, including
+failed verification. Start over after failure, restart or ticket expiry.
+The PUT can overwrite its temporary object until expiry. It cannot change the
+verified local copy.
+
 ## The transfer plane
 
 Unset `MATRIX_FILE_PUBLIC_URL` is the default and means inline-only: `matrix_submit_asset`

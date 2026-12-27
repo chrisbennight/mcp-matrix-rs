@@ -257,6 +257,7 @@ fn stand_in_binaries(dir: &std::path::Path) -> MediaBinaries {
 
 struct WireServer {
     base: String,
+    endpoint: &'static str,
     client: reqwest::Client,
 }
 
@@ -298,7 +299,11 @@ impl WireServer {
         allowed_hosts: Vec<String>,
         files: Option<std::sync::Arc<matrix_server::files::FilePlane>>,
     ) -> Self {
-        let app = matrix_server::router(engine, binaries, allowed_hosts, files);
+        let app = matrix_server::router(engine, binaries, allowed_hosts, files, None);
+        Self::serve(app).await
+    }
+
+    async fn serve(app: axum::Router) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -308,6 +313,7 @@ impl WireServer {
         });
         Self {
             base: format!("http://{addr}"),
+            endpoint: "/mcp",
             client: reqwest::Client::new(),
         }
     }
@@ -333,7 +339,7 @@ impl WireServer {
         });
         let response = self
             .client
-            .post(format!("{}/mcp", self.base))
+            .post(format!("{}{}", self.base, self.endpoint))
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", "2026-07-28")
@@ -357,6 +363,147 @@ impl WireServer {
         )
         .await
     }
+}
+
+#[tokio::test]
+async fn s3_submission_requires_the_issuing_subject_and_verified_bytes() -> anyhow::Result<()> {
+    use axum::extract::Path;
+    use axum::{body::Bytes, routing::put};
+    use serde_json::json;
+    use sha2::Digest;
+    let bytes = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let put_bytes = bytes.clone();
+    let store = WireServer::serve(
+        axum::Router::new().route(
+            "/media/in/{key}",
+            put(move |Path(key): Path<String>, data: Bytes| async move {
+                put_bytes.lock().unwrap().insert(key, data);
+            })
+            .get(move |Path(key): Path<String>| async move {
+                (
+                    [
+                        ("etag", "\"fixture\""),
+                        ("last-modified", "Wed, 23 Dec 2026 12:00:00 GMT"),
+                    ],
+                    bytes
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .expect("GET must use the uploaded key")
+                        .clone(),
+                )
+            }),
+        ),
+    )
+    .await;
+    let api = object_store::aws::AmazonS3Builder::new()
+        .with_bucket_name("media")
+        .with_endpoint(store.base)
+        .with_allow_http(true)
+        .with_region("test")
+        .with_access_key_id("fixture")
+        .with_secret_access_key("fixture")
+        .build()?;
+    let storage = matrix_server::files::s3::Storage::new(api, "media".into(), "fixture".into());
+    let engine = Engine::new(
+        canvas(),
+        Rate::new(25).unwrap(),
+        WledClient::new("http://127.0.0.1:1", Duration::from_secs(1))?,
+        "127.0.0.1:1".parse()?,
+    );
+    let scratch = std::env::temp_dir().join(format!("matrix-s3-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch)?;
+    let server = WireServer::serve(matrix_server::router(
+        engine,
+        stand_in_binaries(&scratch),
+        vec!["127.0.0.1".into()],
+        Some(wire_plane("s3").await),
+        Some(storage),
+    ))
+    .await;
+    let gateway = |user: &'static str| {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("authorization", "Bearer fixture".parse().unwrap());
+        headers.insert(
+            "x-forwarded-user",
+            reqwest::header::HeaderValue::from_static(user),
+        );
+        WireServer {
+            endpoint: "/mcp/agw",
+            base: server.base.clone(),
+            client: reqwest::Client::builder()
+                .default_headers(headers)
+                .build()
+                .unwrap(),
+        }
+    };
+    let a = gateway("a");
+    let b = gateway("b");
+    assert_eq!(
+        server
+            .client
+            .post(format!("{}/mcp/agw", server.base))
+            .bearer_auth("fixture")
+            .send()
+            .await?
+            .status(),
+        401
+    );
+    for (client, enabled) in [(&server, false), (&a, true)] {
+        let list = client.rpc("tools/list", None, json!({})).await;
+        assert_eq!(
+            list["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "prepare_upload"),
+            enabled
+        );
+    }
+    let payload = vec![1u8; 32768];
+    let hash = format!("{:x}", sha2::Sha256::digest(&payload));
+    let prepare = async |hash: &str| {
+        let grant = a
+            .call_tool(
+                "prepare_upload",
+                json!({"size":payload.len(),"sha256":hash}),
+            )
+            .await["result"]["structuredContent"]
+            .clone();
+        server
+            .client
+            .put(grant["upload"]["url"].as_str().unwrap())
+            .body(payload.clone())
+            .send()
+            .await
+            .map_err(|e| e.without_url())?
+            .error_for_status()
+            .map_err(|e| e.without_url())?;
+        Ok::<_, reqwest::Error>(grant["file"].clone())
+    };
+    let submit = async |client: &WireServer, file: &serde_json::Value| {
+        client
+            .call_tool("matrix_submit_asset", json!({"source":file}))
+            .await
+    };
+    let file = &prepare(&hash).await?;
+    for refused in [
+        submit(&b, file).await,
+        submit(&a, &json!("s3://media/in/unrelated")).await,
+        submit(&server, file).await,
+    ] {
+        assert!(refused["error"].is_object() || refused["result"]["isError"] == true);
+    }
+    assert_eq!(
+        tool_payload(&submit(&a, file).await)["source_bytes"],
+        payload.len()
+    );
+    let replay = submit(&a, file).await;
+    assert!(replay["error"].is_object() || replay["result"]["isError"] == true);
+    let mismatch = submit(&a, &prepare(&"0".repeat(64)).await?).await;
+    assert!(mismatch.to_string().contains("matrix_file_digest_mismatch"));
+    std::fs::remove_dir_all(scratch)?;
+    Ok(())
 }
 
 /// A transfer plane staging into a scratch directory this test owns.

@@ -30,13 +30,14 @@ asset is refused rather than shown degraded.
 formats. Decode runs out of process under a hard timeout and resource limits, with caps
 on source size, duration, dimensions, and normalized output.
 
-**Media arrives on a plane of its own, and is pushed rather than pulled.** Bytes past the
+**Native transfers push media to the server.** Bytes past the
 inline cap never travel in a tool argument. A trusted intermediary asks this server for an
 upload authorization, this server mints a single-use descriptor pointing at its own ingest
 route, and the intermediary streams the media there; a later tool call names the staged
 source and gets an ordinary asset. Nothing dereferences a destination an MCP caller chose
 — that stays permanently out of scope — and the plane is off entirely unless an operator
-configures a public origin.
+configures a public origin. The optional S3 endpoint retrieves only uploads
+that the server authorized in its own private bucket.
 
 **The device is protected in software.** Full-canvas luminance is clamped against the
 panel's reported ceiling. A HUB75 panel multiplexes, so full white across 4096 pixels

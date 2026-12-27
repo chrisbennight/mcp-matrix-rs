@@ -51,15 +51,14 @@ succeed. `MATRIX_DECODER_ADDRESS_SPACE_MB` in [configuration](configuration.md#d
 covers the symptom and how to size it.
 
 The decoder receives no inherited environment and cannot fetch a caller-selected URL.
-The MCP tool surface resolves a base64 `data:` URI, and — when the transfer plane is
-enabled — a reference this server itself minted for bytes already in its own staging
-directory. Neither is a fetch: there is no code path that dereferences a destination a
-caller named.
+The MCP service accepts inline data and its own staged files.
+The [optional S3 route](configuration.md#s3-uploads) downloads only from the
+operator's private bucket after checking the ticket and its owner.
 
 ## File staging
 
 The transfer plane is off unless `MATRIX_FILE_PUBLIC_URL` is set. When it is enabled,
-bytes are pushed to this server rather than pulled by it: a trusted intermediary asks for
+native transfers use a direct push. A trusted intermediary asks for
 an upload authorization, this server returns a single-use descriptor pointing at its own
 `PUT /files/upload/{id}` route, and the intermediary streams the media there. Only then
 does an ordinary `matrix_submit_asset` call name the staged source.
@@ -112,7 +111,8 @@ authentication, and the operator still owns that boundary.
 ## Network requirements
 
 The server initiates HTTP requests to WLED and sends UDP DDP packets to the configured
-panel. Restrict its egress to that device where the deployment platform supports it.
+panel. Restrict egress to that device and, when S3 uploads are enabled, HTTPS
+to the configured storage origin.
 Keep WLED's realtime timeout enabled so an interrupted server returns the panel to its
 ambient behavior instead of freezing the last frame.
 

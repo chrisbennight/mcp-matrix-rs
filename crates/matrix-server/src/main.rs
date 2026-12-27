@@ -258,7 +258,18 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let app = matrix_server::router(engine.clone(), binaries, args.allowed_hosts.clone(), files);
+    let storage = matrix_server::files::s3::Storage::configure()?;
+    anyhow::ensure!(
+        storage.is_none() || files.is_some(),
+        "S3 requires the file staging plane"
+    );
+    let app = matrix_server::router(
+        engine.clone(),
+        binaries,
+        args.allowed_hosts.clone(),
+        files,
+        storage,
+    );
 
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
