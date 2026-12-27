@@ -127,7 +127,7 @@ continues each region's motion by exactly one ordinary step, never a jump. For a
 unphased region the wrap falls in its idle gap; a phase can place it mid-crossing,
 where the glyphs are visible but still advance as if no seam existed.
 
-## Media is pushed to this server, never fetched by it
+## Native media transfers push to the server
 
 The obvious way to accept media past the inline cap is to take a URL and fetch it. That
 is the confused-deputy pattern this server refuses: the caller chose the destination, the
@@ -135,18 +135,18 @@ caller can be prompt-injected, and dereferencing it would make this server their
 agent. The blast radius is small — the worst case is an attacker's picture on a wall —
 but it is the wrong design centre.
 
-The next-most-obvious alternative is to fetch only from an operator-configured transfer
-endpoint. That is better, and still wrong for this server: it means holding someone
-else's credential, having a destination that can be misconfigured, and owning an outbound
-HTTP client whose failure modes are ours.
-
-What actually ships inverts the direction. A trusted intermediary calls
+For native transfers, a trusted intermediary calls
 `files/authorizeUpload` on this server; this server mints a single-use ticket and returns
 a descriptor pointing at its own ingest route; the intermediary streams the bytes there.
-There is no fetch anywhere in the server, no credential held for anyone else's endpoint,
+There is no fetch on this path, no credential held for anyone else's endpoint,
 and no destination to get wrong. It also needs no per-deployment transfer configuration
 beyond this server's own public origin, and it is what the draft file-transfer contract
 already expects an upstream to do.
+
+Some gateways cannot push native files. For them the optional S3 route accepts
+the cost of a storage credential and outbound client confined to an operator's
+private store. A random key and verified subject must match a live ticket
+before any read. Both paths use the same capacity limit, byte checks and decoder.
 
 The cost is that the plane only works where this server is reachable at a hostname an
 intermediary can dial — which means it is unavailable under `--stdio`, and that

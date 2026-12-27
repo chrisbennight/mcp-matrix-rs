@@ -6,6 +6,7 @@
 //! is passed as an ordinary tool argument, which is the protocol's cross-call
 //! mechanism.
 
+use crate::files::s3::{Storage, Subject, Upload};
 use crate::state::Engine;
 use crate::tools::{self, FileValue, RegionParam};
 use rmcp::handler::server::wrapper::Parameters;
@@ -24,6 +25,7 @@ pub struct MediaBinaries {
 
 #[derive(Clone)]
 pub struct MatrixHandler {
+    pub(crate) storage: Option<Arc<Storage>>,
     engine: Arc<Engine>,
     binaries: MediaBinaries,
     files: Option<Arc<crate::files::FilePlane>>,
@@ -32,6 +34,7 @@ pub struct MatrixHandler {
 impl MatrixHandler {
     pub fn new(engine: Arc<Engine>, binaries: MediaBinaries) -> Self {
         Self {
+            storage: None,
             engine,
             binaries,
             files: None,
@@ -136,8 +139,43 @@ fn json<T: serde::Serialize>(value: &T) -> Result<String, McpError> {
     serde_json::to_string(value).map_err(|e| fail(e, "matrix_serialization_failed"))
 }
 
+fn subject(ctx: &RequestContext<RoleServer>) -> Result<Subject, McpError> {
+    ctx.extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|parts| parts.extensions.get::<Subject>())
+        .copied()
+        .ok_or_else(|| McpError::invalid_request("missing verified subject", None))
+}
+
 #[tool_router]
 impl MatrixHandler {
+    #[tool(
+        description = "Prepare a private S3 upload. PUT the bytes using the grant in structuredContent, then submit the returned file as source. A submission consumes the reference."
+    )]
+    async fn prepare_upload(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(upload): Parameters<Upload>,
+    ) -> Result<rmcp::model::CallToolResult, McpError> {
+        let (Some(storage), Some(files)) = (&self.storage, &self.files) else {
+            return Err(McpError::new(
+                rmcp::model::ErrorCode::METHOD_NOT_FOUND,
+                "prepare_upload",
+                None,
+            ));
+        };
+        let value = storage
+            .prepare(files, subject(&context)?, upload)
+            .await
+            .map_err(|e| fail(&e, e.code()))?;
+        let mut result =
+            rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+                "Upload details are in structuredContent.",
+            )]);
+        result.structured_content = Some(value);
+        Ok(result)
+    }
+
     #[tool(
         description = "Read the panel: identity, firmware, dimensions, the framerate it \
                        is achieving, and its power draw against any configured ceiling. \
@@ -177,8 +215,17 @@ impl MatrixHandler {
     )]
     async fn matrix_submit_asset(
         &self,
-        Parameters(SubmitParams { source }): Parameters<SubmitParams>,
+        context: RequestContext<RoleServer>,
+        Parameters(SubmitParams { mut source }): Parameters<SubmitParams>,
     ) -> Result<String, McpError> {
+        if let (Some(storage), Some(files)) = (&self.storage, &self.files)
+            && !source.uri.starts_with("data:")
+        {
+            source.uri = storage
+                .stage(files, subject(&context)?, &source.uri)
+                .await
+                .map_err(|e| fail(&e, e.code()))?;
+        }
         let report = tools::submit_asset(
             &self.engine,
             &source,
@@ -387,12 +434,15 @@ fn annotate_file_input(tool: &mut rmcp::model::Tool) {
     );
 }
 
-fn catalog_tools(files_enabled: bool) -> Vec<Tool> {
+fn catalog_tools(files_enabled: bool, s3: bool) -> Vec<Tool> {
     let mut tools = MatrixHandler::tool_router().list_all();
+    tools.retain(|t| s3 || t.name != "prepare_upload");
     tools.sort_by(|a, b| a.name.cmp(&b.name));
     for tool in &mut tools {
         normalize_tool_schemas(tool);
-        if files_enabled && tool.name == "matrix_submit_asset" {
+        if s3 && tool.name == "matrix_submit_asset" {
+            tool.description=Some("Hold a media asset without playing it. Pass a data URI up to 16 KiB or the file from prepare_upload as source.".into());
+        } else if files_enabled && tool.name == "matrix_submit_asset" {
             annotate_file_input(tool);
         }
     }
@@ -560,7 +610,7 @@ impl ServerHandler for MatrixHandler {
     ) -> Result<rmcp::model::CustomResult, McpError> {
         use crate::files::AuthorizeUploadParams;
 
-        if request.method != crate::files::AUTHORIZE_UPLOAD {
+        if self.storage.is_some() || request.method != crate::files::AUTHORIZE_UPLOAD {
             return Err(McpError::new(
                 rmcp::model::ErrorCode::METHOD_NOT_FOUND,
                 request.method,
@@ -607,7 +657,7 @@ impl ServerHandler for MatrixHandler {
         // The file annotation appears only where the transfer plane can actually
         // receive one. An inline-only deployment therefore does not advertise an
         // upload capability it would then refuse.
-        let tools = catalog_tools(self.files.is_some());
+        let tools = catalog_tools(self.files.is_some(), self.storage.is_some());
 
         Ok(ListToolsResult {
             tools,
@@ -861,7 +911,7 @@ mod tests {
     fn catalog_schemas_pass_mcp_inspector_portability_rules() {
         let mut findings = Vec::new();
         for files_enabled in [false, true] {
-            for tool in catalog_tools(files_enabled) {
+            for tool in catalog_tools(files_enabled, false) {
                 let mut schemas =
                     vec![("inputSchema", Value::Object((*tool.input_schema).clone()))];
                 if let Some(output) = tool.output_schema {

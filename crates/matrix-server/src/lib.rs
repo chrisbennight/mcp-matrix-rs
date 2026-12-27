@@ -1,8 +1,7 @@
 //! MCP server for the matrix render engine.
 //!
 //! Protocol `2026-07-28`, served over Streamable HTTP or, for a spawning client, over
-//! stdio. The application has no client-authentication path and all callers share
-//! engine state.
+//! stdio. All callers share engine state. Only the optional S3 route verifies a gateway.
 
 pub mod files;
 pub mod mcp;
@@ -30,26 +29,39 @@ pub fn router(
     binaries: MediaBinaries,
     allowed_hosts: Vec<String>,
     files: Option<Arc<files::FilePlane>>,
+    storage: Option<Arc<files::s3::Storage>>,
 ) -> axum::Router {
-    let handler_files = files.clone();
-    let service = StreamableHttpService::new(
-        move || {
-            Ok(MatrixHandler::new(engine.clone(), binaries.clone())
-                .with_files(handler_files.clone()))
-        },
-        LocalSessionManager::default().into(),
-        // Stateless for every protocol version, not only for clients negotiating
-        // 2026-07-28: this server keeps nothing per connection, so a session would be a
-        // fiction the transport had to maintain.
-        StreamableHttpServerConfig::default()
-            .with_legacy_session_mode(false)
-            .with_json_response(true)
-            .with_allowed_hosts(allowed_hosts),
-    );
+    let service_for = |storage: Option<Arc<files::s3::Storage>>| {
+        let mut handler =
+            MatrixHandler::new(engine.clone(), binaries.clone()).with_files(files.clone());
+        handler.storage = storage;
+        StreamableHttpService::new(
+            move || Ok(handler.clone()),
+            LocalSessionManager::default().into(),
+            // Stateless for every protocol version, not only for clients negotiating
+            // 2026-07-28: this server keeps nothing per connection, so a session would be a
+            // fiction the transport had to maintain.
+            StreamableHttpServerConfig::default()
+                .with_legacy_session_mode(false)
+                .with_json_response(true)
+                .with_allowed_hosts(allowed_hosts.clone()),
+        )
+    };
 
     let mut app = axum::Router::new()
         .route("/healthz", axum::routing::get(|| async { "ok" }))
-        .nest_service("/mcp", service);
+        .route_service("/mcp", service_for(None))
+        .route_service("/mcp/", service_for(None));
+    if let Some(storage) = storage {
+        app = app.merge(
+            axum::Router::new()
+                .route_service("/mcp/agw", service_for(Some(storage.clone())))
+                .layer(axum::middleware::from_fn_with_state(
+                    storage,
+                    files::s3::authenticate,
+                )),
+        );
+    }
 
     // The ingest route rides the same listener as `/mcp` deliberately. A trusted
     // intermediary reuses the addresses it pinned for the MCP endpoint only when the

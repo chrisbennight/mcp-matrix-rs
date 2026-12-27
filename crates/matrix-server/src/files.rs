@@ -1,19 +1,18 @@
 //! The governed transfer plane: media arrives here instead of in a tool argument.
 //!
-//! Bytes are **pushed** to this server, never pulled by it. A trusted intermediary asks
+//! Native transfers are **pushed** to this server. A trusted intermediary asks
 //! for an upload authorization, this server mints a single-use ticket and hands back a
 //! descriptor pointing at its own ingest route, and the intermediary streams the bytes
 //! there. Only then does an ordinary `matrix_submit_asset` call name the staged source.
 //!
-//! That direction is the whole point. This server dereferences nothing, holds no
-//! credential for anyone else's endpoint, and has no destination to get wrong — the
-//! confused-deputy pattern `resolve_source` refuses is not merely blocked here, it is
-//! absent. What arrives is validated against what was declared before it can be decoded.
+//! The optional S3 endpoint reads only keys minted for its authenticated subject
+//! from the operator's store. Both paths use the same one-use tickets and verifier.
 //!
 //! The plane is off unless an operator configures a public origin. Off means the
 //! authorization method answers method-not-found, which is exactly what a file-aware
 //! intermediary reads as "no native file transfer", so the default posture costs nothing.
 
+pub mod s3;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -179,9 +178,26 @@ pub struct AuthorizeUploadResult {
     pub upload: TransferDescriptor,
 }
 
+#[derive(Clone, Copy)]
+enum Authority {
+    Native([u8; 32]),
+    Subject([u8; 32]),
+}
+
+impl Authority {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Native(a), Self::Native(b)) | (Self::Subject(a), Self::Subject(b)) => {
+                subtle::ConstantTimeEq::ct_eq(&a[..], &b[..]).into()
+            }
+            _ => false,
+        }
+    }
+}
+
 /// An outstanding authorization: somewhere to put bytes and the terms they must meet.
 struct Ticket {
-    credential_hash: [u8; 32],
+    authority: Authority,
     partial: PathBuf,
     final_path: PathBuf,
     /// The reference a tool call redeems. Independent of the upload identifier, which
@@ -423,6 +439,17 @@ impl FilePlane {
         &self,
         params: AuthorizeUploadParams,
     ) -> Result<AuthorizeUploadResult, FileError> {
+        let credential = random_token();
+        let (upload_id, staged_id) =
+            self.reserve(&params, Authority::Native(sha256(credential.as_bytes())))?;
+        self.descriptor(params, credential, upload_id, staged_id)
+    }
+
+    fn reserve(
+        &self,
+        params: &AuthorizeUploadParams,
+        authority: Authority,
+    ) -> Result<(String, String), FileError> {
         // A size the decoder would refuse costs nothing to refuse now, before any bytes
         // are moved. Declaring one is optional in the draft, so its two jobs are kept
         // apart: `ceiling` always bounds what may be streamed, and `declared_size` is an
@@ -459,7 +486,6 @@ impl FilePlane {
         // defeated the point.
         let upload_id = random_token();
         let staged_id = random_token();
-        let credential = random_token();
         let media_type = params
             .mime_type
             .clone()
@@ -469,7 +495,7 @@ impl FilePlane {
         // supplied. The ingest route looks an identifier up in this map and uses the
         // stored path; it never joins a request component onto the staging directory.
         let ticket = Ticket {
-            credential_hash: sha256(credential.as_bytes()),
+            authority,
             partial: self.config.staging_dir.join(format!("{upload_id}.part")),
             final_path: self.config.staging_dir.join(&staged_id),
             staged_id: staged_id.clone(),
@@ -499,6 +525,16 @@ impl FilePlane {
             tickets.insert(upload_id.clone(), TicketState::Idle(Box::new(ticket)));
         }
 
+        Ok((upload_id, staged_id))
+    }
+
+    fn descriptor(
+        &self,
+        params: AuthorizeUploadParams,
+        credential: String,
+        upload_id: String,
+        staged_id: String,
+    ) -> Result<AuthorizeUploadResult, FileError> {
         let url = format!("{}/files/upload/{upload_id}", self.config.public_origin);
 
         let mut headers = HashMap::new();
@@ -543,7 +579,7 @@ impl FilePlane {
     /// so a caller could authorize, begin a slow upload to free the slot, and repeat —
     /// accumulating partial files and connections that `max_staged` was supposed to
     /// bound.
-    fn claim(&self, id: &str, credential: &str) -> Result<(Ticket, InFlight), FileError> {
+    fn claim(&self, id: &str, authority: Authority) -> Result<(Ticket, InFlight), FileError> {
         let mut tickets = self.tickets.lock().expect("transfer state lock");
         let Some(TicketState::Idle(ticket)) = tickets.get(id) else {
             // A transfer already in flight is not claimable twice, and says the same
@@ -551,11 +587,7 @@ impl FilePlane {
             return Err(FileError::UnknownTicket);
         };
 
-        let presented = sha256(credential.as_bytes());
-        // Constant time: a byte-by-byte comparison leaks the prefix length of a guess.
-        let matches: bool =
-            subtle::ConstantTimeEq::ct_eq(&presented[..], &ticket.credential_hash[..]).into();
-        if !matches {
+        if !ticket.authority.matches(&authority) {
             return Err(FileError::BadCredential);
         }
         if Instant::now() > ticket.expires_at {
@@ -595,7 +627,7 @@ impl FilePlane {
         // disconnected. Releasing it explicitly on the return path would skip the
         // cancellation case entirely, and a cancelled upload would hold one of a very
         // small number of slots until the process restarted.
-        let (ticket, _slot) = self.claim(id, credential)?;
+        let (ticket, _slot) = self.claim(id, Authority::Native(sha256(credential.as_bytes())))?;
 
         // Bounded in time as well as in bytes. A transfer that stalls without
         // disconnecting is not cancelled by anything, so the same window that expires an
