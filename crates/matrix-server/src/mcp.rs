@@ -6,7 +6,7 @@
 //! is passed as an ordinary tool argument, which is the protocol's cross-call
 //! mechanism.
 
-use crate::files::s3::{Storage, Subject, Upload};
+use crate::files::s3::{FILES, Storage, Subject, Upload, UploadArgs};
 use crate::state::Engine;
 use crate::tools::{self, FileValue, RegionParam};
 use rmcp::handler::server::wrapper::Parameters;
@@ -218,18 +218,23 @@ impl MatrixHandler {
         context: RequestContext<RoleServer>,
         Parameters(SubmitParams { mut source }): Parameters<SubmitParams>,
     ) -> Result<String, McpError> {
-        if let (Some(storage), Some(files)) = (&self.storage, &self.files)
-            && !source.uri.starts_with("data:")
-        {
-            source.uri = storage
-                .stage(files, subject(&context)?, &source.uri)
-                .await
-                .map_err(|e| fail(&e, e.code()))?;
-        }
+        let caller = if let (Some(storage), Some(files)) = (&self.storage, &self.files) {
+            let caller = subject(&context)?;
+            if source.uri.starts_with("s3:") {
+                source.uri = storage
+                    .stage(files, caller, &source.uri)
+                    .await
+                    .map_err(|e| fail(&e, e.code()))?;
+            }
+            Some(caller)
+        } else {
+            None
+        };
         let report = tools::submit_asset(
             &self.engine,
             &source,
             self.files.as_ref(),
+            caller,
             &self.binaries.ffmpeg,
             &self.binaries.ffprobe,
         )
@@ -579,6 +584,25 @@ const JSON_SCHEMA_TYPES: [&str; 7] = [
     "null", "boolean", "object", "array", "number", "string", "integer",
 ];
 
+fn upload_capability() -> rmcp::model::ExtensionCapabilities {
+    [(
+        FILES.into(),
+        [("upload".into(), json!({}))].into_iter().collect(),
+    )]
+    .into()
+}
+
+fn accepts_upload(context: &RequestContext<RoleServer>) -> bool {
+    context.meta.protocol_version() == Some(rmcp::model::ProtocolVersion::V_2026_07_28)
+        && context
+            .meta
+            .get("io.modelcontextprotocol/clientCapabilities")
+            .is_some_and(|caps| {
+                let settings = &caps["extensions"][FILES];
+                settings.get("revision").is_none() && settings["upload"].is_object()
+            })
+}
+
 #[tool_handler(
     name = "matrix-server",
     // The macro takes a literal, so this cannot read the crate metadata directly. It
@@ -594,6 +618,53 @@ const JSON_SCHEMA_TYPES: [&str; 7] = [
                     behaviour."
 )]
 impl ServerHandler for MatrixHandler {
+    async fn discover(
+        &self,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::DiscoverResult, McpError> {
+        let mut info = self.get_info();
+        if self.storage.is_some() && self.files.is_some() {
+            info.capabilities.extensions = Some(upload_capability());
+        }
+        Ok(rmcp::model::DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            info,
+        ))
+    }
+
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        if request.name == "prepare_upload"
+            && accepts_upload(&context)
+            && let (Some(storage), Some(files)) = (&self.storage, &self.files)
+        {
+            return storage
+                .negotiated_upload(files, subject(&context)?, request)
+                .await;
+        }
+        if request.request_state.is_some() {
+            return Err(McpError::invalid_params("Invalid upload state", None));
+        }
+        if self.storage.is_some()
+            && request.name == "prepare_upload"
+            && request
+                .arguments
+                .as_ref()
+                .is_some_and(|args| args.contains_key("file"))
+        {
+            let mut required = rmcp::model::ClientCapabilities::default();
+            required.extensions = Some(upload_capability());
+            return Err(McpError::missing_required_client_capability(required));
+        }
+        Self::tool_router()
+            .call(rmcp::handler::server::tool::ToolCallContext::new(
+                self, request, context,
+            ))
+            .await
+    }
     /// Serve the draft's upload authorization when the transfer plane is configured.
     ///
     /// Everything else — including this method on an inline-only server — falls through
@@ -650,14 +721,20 @@ impl ServerHandler for MatrixHandler {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         // Deterministic order so a client cache and an LLM prompt cache both hit; the
         // router yields registration order, which is stable per build but not sorted.
         // The file annotation appears only where the transfer plane can actually
         // receive one. An inline-only deployment therefore does not advertise an
         // upload capability it would then refuse.
-        let tools = catalog_tools(self.files.is_some(), self.storage.is_some());
+        let mut tools = catalog_tools(self.files.is_some(), self.storage.is_some());
+        if accepts_upload(&context)
+            && let Some(tool) = tools.iter_mut().find(|t| t.name == "prepare_upload")
+        {
+            tool.input_schema = rmcp::handler::server::common::schema_for_type::<UploadArgs>();
+            tool.description=Some("Upload media with a base64url SHA-256 digest and submit the verified file as source once.".into());
+        }
 
         Ok(ListToolsResult {
             tools,
