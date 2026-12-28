@@ -31,7 +31,7 @@ pub struct Upload {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Subject([u8; 32]);
+pub struct Subject(pub(super) [u8; 32]);
 
 pub(crate) async fn authenticate(
     State(storage): State<Arc<Storage>>,
@@ -138,7 +138,24 @@ impl Storage {
             }),
             name: None,
         };
-        let (id, _) = plane.reserve(&params, Authority::Subject(subject.0))?;
+        let (id, url, ttl) = self
+            .issue(plane, &params, Authority::Subject(subject.0))
+            .await?;
+        let key = format!("in/{id}");
+        Ok(
+            json!({"file":{"uri":format!("s3://{}/{key}",self.bucket),"bucket":self.bucket,"key":key,
+            "size":upload.size,"sha256":upload.sha256,"mimeType":params.mime_type},
+            "upload":{"method":"PUT","url":url,"headers":{"content-length":upload.size.to_string()},"expires_in_seconds":ttl.as_secs()}}),
+        )
+    }
+
+    async fn issue(
+        &self,
+        plane: &FilePlane,
+        params: &AuthorizeUploadParams,
+        authority: Authority,
+    ) -> Result<(String, String, Duration), FileError> {
+        let (id, _) = plane.reserve(params, authority)?;
         let key = format!("in/{id}");
         let ttl = plane.config.ttl.min(Duration::from_secs(600));
         let url = self
@@ -147,14 +164,10 @@ impl Storage {
             .await
             .map_err(|_| {
                 // No grant was issued. Retire the unused ticket unless it already expired.
-                drop(plane.claim(&id, Authority::Subject(subject.0)));
+                drop(plane.claim(&id, authority));
                 FileError::Staging("could not sign S3 upload".into())
             })?;
-        Ok(
-            json!({"file":{"uri":format!("s3://{}/{key}",self.bucket),"bucket":self.bucket,"key":key,
-            "size":upload.size,"sha256":upload.sha256,"mimeType":params.mime_type},
-            "upload":{"method":"PUT","url":url.as_str(),"headers":{"content-length":upload.size.to_string()},"expires_in_seconds":ttl.as_secs()}}),
-        )
+        Ok((id, url.into(), ttl))
     }
 
     pub(crate) async fn stage(
@@ -166,9 +179,18 @@ impl Storage {
         let id = uri
             .strip_prefix(&format!("s3://{}/in/", self.bucket))
             .ok_or(FileError::UnknownTicket)?;
+        self.confirm(plane, id, Authority::Subject(subject.0)).await
+    }
+
+    async fn confirm(
+        &self,
+        plane: &FilePlane,
+        id: &str,
+        authority: Authority,
+    ) -> Result<String, FileError> {
         // A claim checks owner and expiry and consumes the ticket before any I/O.
         let (ticket, _slot) = plane
-            .claim(id, Authority::Subject(subject.0))
+            .claim(id, authority)
             .map_err(|_| FileError::UnknownTicket)?;
         tokio::time::timeout(plane.config.ttl, async {
             let object = self
@@ -183,5 +205,108 @@ impl Storage {
         .await
         .map_err(|_| FileError::Expired)??;
         Ok(format!("{STAGED_PREFIX}{}", ticket.staged_id))
+    }
+}
+
+pub(crate) const FILES: &str = "io.modelcontextprotocol/files";
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UploadArgs {
+    file: FileInput,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(inline, extend("x-mcp-file" = {}))]
+struct FileInput {
+    #[schemars(length(min = 1, max = 128))]
+    id: String,
+    name: String,
+    mime_type: String,
+    #[schemars(range(min = 1))]
+    size: u64,
+    digest: DigestInput,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DigestInput {
+    #[schemars(extend("const"="sha-256"))]
+    algorithm: String,
+    value: String,
+}
+
+impl Storage {
+    pub(crate) async fn negotiated_upload(
+        &self,
+        plane: &FilePlane,
+        caller: Subject,
+        request: rmcp::model::CallToolRequestParams,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        use rmcp::model::{CallToolResult, InputRequiredResult, MetaObject};
+        let invalid =
+            || rmcp::ErrorData::invalid_params("Invalid upload arguments or retry state", None);
+        let mut args = Value::Object(request.arguments.unwrap_or_default());
+        // JSON Schema treats an integral decimal and the equivalent integer alike.
+        if let Some(size) = args.pointer_mut("/file/size")
+            && size.is_f64()
+            && let Some(n) = size.as_f64()
+            && n.fract() == 0.0
+            && (0.0..=9007199254740991.0).contains(&n)
+        {
+            *size = json!(n as u64);
+        }
+        let file = serde_json::from_value::<UploadArgs>(args)
+            .map_err(|_| invalid())?
+            .file;
+        if file.size == 0
+            || !(1..=128).contains(&file.id.chars().count())
+            || file.digest.algorithm != "sha-256"
+        {
+            return Err(invalid());
+        }
+        // Only this tool can claim a draft ticket. Typed serialization fixes member order.
+        let authority = Authority::Draft {
+            owner: caller.0,
+            arguments: sha256(&serde_json::to_vec(&file).map_err(|_| invalid())?),
+        };
+        if let Some(id) = request.request_state {
+            return match self.confirm(plane, &id, authority).await {
+                Ok(uri) => Ok(CallToolResult::structured(
+                    json!({"file":{"uri":uri,"mimeType":file.mime_type,"size":file.size}}),
+                )
+                .into()),
+                Err(FileError::UnknownTicket) => Err(invalid()),
+                Err(error) => Ok(CallToolResult::error(vec![rmcp::model::ContentBlock::text(
+                    error.public_code(),
+                )])
+                .into()),
+            };
+        }
+        let params = AuthorizeUploadParams {
+            size: Some(file.size),
+            mime_type: Some(file.mime_type),
+            digest: Some(FileDigest {
+                algorithm: file.digest.algorithm,
+                value: file.digest.value,
+            }),
+            name: Some(file.name),
+        };
+        let started = std::time::SystemTime::now();
+        let (id, url, ttl) = self
+            .issue(plane, &params, authority)
+            .await
+            .map_err(|e| rmcp::ErrorData::invalid_params(e.public_code(), None))?;
+        let expiry = chrono::DateTime::<chrono::Utc>::from(started + ttl);
+        let mut meta = MetaObject::new();
+        let target = json!({
+            "fileId": file.id, "url": url, "credentials": "omit",
+            "expiresAt": expiry.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        });
+        meta.insert(FILES.into(), json!({"uploads": [target]}));
+        Ok(InputRequiredResult::from_request_state(id)
+            .with_meta(meta)
+            .into())
     }
 }

@@ -93,7 +93,15 @@ with its dedicated `MATRIX_AGW_BEARER`, remove `X-MCP-Identity` and overwrite
 `X-Forwarded-User` with a single verified subject from one issuer. Keep
 `/mcp` private. Playback and stored assets remain shared.
 
-Call `prepare_upload` with byte `size`, lowercase hexadecimal `sha256` and optional
+For the [draft file extension](https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/de5d3fb0e82cbc6ed3c5f2644704f6d81897106b/specification/draft/file-uploads.md#retry),
+declare upload support on listing and calling `prepare_upload`. Supply the
+non-empty file descriptor with its unpadded base64url SHA-256. PUT to the
+target in `result._meta["io.modelcontextprotocol/files"].uploads` without
+cookies or MCP credentials. Retry once with the same arguments and
+`requestState`. This consumes the ticket and verifies the bytes. Pass the
+returned `file` once as `source` to `matrix_submit_asset`.
+
+Otherwise call `prepare_upload` with byte `size`, lowercase hexadecimal `sha256` and optional
 `mimeType`. A trusted client reads `structuredContent.upload` privately and sends
 the bytes with the returned PUT URL and headers. Keep grants out of transcripts.
 Pass `structuredContent.file` as `source` to `matrix_submit_asset`. Only its

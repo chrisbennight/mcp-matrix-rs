@@ -327,13 +327,17 @@ impl WireServer {
         name: Option<&str>,
         mut params: serde_json::Value,
     ) -> serde_json::Value {
-        params["_meta"] = serde_json::json!({
-            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientCapabilities": {},
-        });
+        params["_meta"]["io.modelcontextprotocol/protocolVersion"] =
+            serde_json::json!("2026-07-28");
+        if params["_meta"]
+            .get("io.modelcontextprotocol/clientCapabilities")
+            .is_none()
+        {
+            params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = serde_json::json!({});
+        }
         let body = serde_json::json!({
             "jsonrpc": "2.0",
-            "id": 1,
+            "id": if params.get("requestState").is_some(){2}else{1},
             "method": method,
             "params": params,
         });
@@ -486,6 +490,72 @@ async fn s3_submission_requires_the_issuing_subject_and_verified_bytes() -> anyh
             .call_tool("matrix_submit_asset", json!({"source":file}))
             .await
     };
+    const FILES: &str = "io.modelcontextprotocol/files";
+    let meta = |dir: &str| json!({"io.modelcontextprotocol/clientCapabilities":{"extensions":{(FILES):{(dir):{}}}}});
+    let discover = a.rpc("server/discover", None, json!({})).await;
+    assert!(discover["result"]["capabilities"]["extensions"][FILES]["upload"].is_object());
+    for direction in ["upload", "download"] {
+        let list = a
+            .rpc("tools/list", None, json!({"_meta":meta(direction)}))
+            .await;
+        let upload = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "prepare_upload")
+            .unwrap();
+        assert_eq!(
+            upload["inputSchema"]["properties"]["file"]["x-mcp-file"].is_object(),
+            direction == "upload"
+        );
+    }
+    use base64::Engine as _;
+    let digest =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(&payload));
+    let mut request = json!({"name":"prepare_upload","_meta":meta("upload"),"arguments":{"file":{
+        "id":"one","name":"sample.bin","size":payload.len(),"mimeType":"application/octet-stream",
+        "digest":{"algorithm":"sha-256","value":digest}}}});
+    let negotiate = async |client: &WireServer, params: &serde_json::Value| {
+        client
+            .rpc("tools/call", Some("prepare_upload"), params.clone())
+            .await
+    };
+    let initial = negotiate(&a, &request).await;
+    let pending = &initial["result"];
+    assert_eq!(pending["resultType"], "input_required");
+    assert!(pending.get("structuredContent").is_none());
+    let target = &pending["_meta"][FILES]["uploads"][0];
+    assert_eq!(target["fileId"], "one");
+    assert_eq!(target["credentials"], "omit");
+    server
+        .client
+        .put(target["url"].as_str().unwrap())
+        .body(payload.clone())
+        .send()
+        .await
+        .map_err(|e| e.without_url())?
+        .error_for_status()
+        .map_err(|e| e.without_url())?;
+    request["requestState"] = pending["requestState"].clone();
+    let mut changed = request.clone();
+    changed["arguments"]["file"]["name"] = json!("other.bin");
+    for refused in [negotiate(&b, &request).await, negotiate(&a, &changed).await] {
+        assert_eq!(refused["error"]["code"], -32602);
+    }
+    let completed = negotiate(&a, &request).await;
+    let staged = &completed["result"]["structuredContent"]["file"];
+    assert!(staged["uri"].is_string());
+    assert_eq!(negotiate(&a, &request).await["error"]["code"], -32602);
+    for client in [&b, &server] {
+        let refused = submit(client, staged).await;
+        assert!(refused["error"].is_object() || refused["result"]["isError"] == true);
+    }
+    assert_eq!(
+        tool_payload(&submit(&a, staged).await)["source_bytes"],
+        payload.len()
+    );
+    let replay = submit(&a, staged).await;
+    assert!(replay["error"].is_object() || replay["result"]["isError"] == true);
     let file = &prepare(&hash).await?;
     for refused in [
         submit(&b, file).await,

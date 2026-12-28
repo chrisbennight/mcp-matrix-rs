@@ -182,11 +182,25 @@ pub struct AuthorizeUploadResult {
 enum Authority {
     Native([u8; 32]),
     Subject([u8; 32]),
+    Draft {
+        owner: [u8; 32],
+        arguments: [u8; 32],
+    },
 }
 
 impl Authority {
     fn matches(&self, other: &Self) -> bool {
         match (self, other) {
+            (
+                Self::Draft {
+                    owner: a,
+                    arguments: x,
+                },
+                Self::Draft {
+                    owner: b,
+                    arguments: y,
+                },
+            ) => a == b && x == y,
             (Self::Native(a), Self::Native(b)) | (Self::Subject(a), Self::Subject(b)) => {
                 subtle::ConstantTimeEq::ct_eq(&a[..], &b[..]).into()
             }
@@ -268,6 +282,7 @@ impl Drop for Ticket {
 /// staged bytes, so there is one cleanup path rather than one per outcome.
 #[derive(Debug)]
 pub struct Staged {
+    owner: Option<[u8; 32]>,
     path: PathBuf,
     pub media_type: String,
     pub bytes: u64,
@@ -701,6 +716,10 @@ impl FilePlane {
         self.staged.lock().expect("transfer state lock").insert(
             ticket.staged_id.clone(),
             Staged {
+                owner: match ticket.authority {
+                    Authority::Native(_) => None,
+                    Authority::Subject(owner) | Authority::Draft { owner, .. } => Some(owner),
+                },
                 path: ticket.final_path.clone(),
                 media_type: ticket.media_type.clone(),
                 bytes: written,
@@ -722,6 +741,10 @@ impl FilePlane {
     /// this plane did not stage, which is what makes an unrecognised reference a refusal
     /// rather than a lookup somewhere else.
     pub async fn take(&self, uri: &str) -> Option<Staged> {
+        self.take_for(uri, None).await
+    }
+
+    pub(crate) async fn take_for(&self, uri: &str, subject: Option<s3::Subject>) -> Option<Staged> {
         let id = uri.strip_prefix(STAGED_PREFIX)?;
         let ttl = self.config.ttl;
 
@@ -731,6 +754,9 @@ impl FilePlane {
             // first would let a concurrent authorization observe neither and admit work
             // past the ceiling.
             let mut entries = self.staged.lock().expect("transfer state lock");
+            if entries.get(id)?.owner != subject.map(|s| s.0) {
+                return None;
+            }
             let staged = entries.remove(id)?;
 
             // Checked here rather than left to the sweeper. This reference is the only

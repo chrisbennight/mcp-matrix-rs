@@ -240,10 +240,11 @@ impl ResolvedSource {
 pub async fn resolve_source(
     value: &FileValue,
     plane: Option<&Arc<crate::files::FilePlane>>,
+    subject: Option<crate::files::s3::Subject>,
 ) -> Result<ResolvedSource, ToolError> {
     if !value.uri.starts_with("data:")
         && let Some(plane) = plane
-        && let Some(staged) = plane.take(&value.uri).await
+        && let Some(staged) = plane.take_for(&value.uri, subject).await
     {
         return Ok(ResolvedSource::Staged(staged));
     }
@@ -373,12 +374,13 @@ pub async fn submit_asset(
     engine: &Arc<Engine>,
     value: &FileValue,
     plane: Option<&Arc<crate::files::FilePlane>>,
+    subject: Option<crate::files::s3::Subject>,
     ffmpeg_bin: &str,
     ffprobe_bin: &str,
 ) -> Result<AssetReport, ToolError> {
     // Held across the decode: a staged source owns its file, and dropping it is what
     // removes the bytes. The asset that results says nothing about where they came from.
-    let source = resolve_source(value, plane).await?;
+    let source = resolve_source(value, plane, subject).await?;
 
     let params = NormalizeParams {
         canvas: engine.canvas,
