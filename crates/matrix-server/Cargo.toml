@@ -26,9 +26,10 @@ rmcp = { version = "3", default-features = false, features = [
     "transport-io",
 ] }
 axum = "0.8"
+jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs"] }
 object_store = { version = "0.14.3", default-features = false, features = ["aws"] }
-# Used only by the --healthcheck self-probe (a plain loopback GET).
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# Reads the gateway's public signing keys, and serves the --healthcheck self-probe.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 serde = { version = "1", features = ["derive"] }

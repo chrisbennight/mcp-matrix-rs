@@ -88,10 +88,18 @@ and `MATRIX_S3_BUCKET` for path-style access. Inject `MATRIX_S3_CREDENTIALS_JSON
 with `accessKeyId` and `secretAccessKey` for a dedicated private bucket with
 read and write access. Configure object expiry and upload limits at the store.
 
-Route `/mcp/agw` only through a trusted gateway. It must replace Authorization
-with its dedicated `MATRIX_AGW_BEARER`, remove `X-MCP-Identity` and overwrite
-`X-Forwarded-User` with a single verified subject from one issuer. Keep
-`/mcp` private. Playback and stored assets remain shared.
+`/mcp/agw` accepts the shared key `MATRIX_AGW_BEARER`. A gateway that uses this key
+removes `X-MCP-Identity` and overwrites `X-Forwarded-User` with one verified user from one issuer.
+Without `X-Forwarded-User` the caller is `shared-key`. An upload belongs to the user and
+sign-in method that prepared it. Keep `/mcp` private. Playback and stored assets remain shared.
+
+To also accept a signed RS256 token on `/mcp/agw`, set `MATRIX_AUTHENTIK_ISSUER`,
+`MATRIX_AUTHENTIK_JWKS_URL`, `MATRIX_AUTHENTIK_AUDIENCE` and `MATRIX_AUTHENTIK_ACTOR`.
+They specify the token's `iss`, the address of the issuer's public keys, its `aud` and
+its `act.sub`. The log records the user (`sub`) and the calling program (`act.act.sub`).
+The server downloads the public keys once, at start-up, and exits with the cause if that
+fails. Restart it after the issuer's key is replaced. Use an `https` address: over plain
+`http`, anyone on the network path could replace the keys.
 
 For the [draft file extension](https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/de5d3fb0e82cbc6ed3c5f2644704f6d81897106b/specification/draft/file-uploads.md#retry),
 declare upload support on listing and calling `prepare_upload`. Supply the

@@ -6,6 +6,11 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- `/mcp/agw` also accepts a signed RS256 token, configured with the four
+  `MATRIX_AUTHENTIK_*` settings, and the shared key without `X-Forwarded-User`.
+
 ### Changed
 
 - Every merge to `main` that changes the image publishes it as `sha-<commit>`. Version
