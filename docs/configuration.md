@@ -23,7 +23,7 @@ variable listed below. Run `matrix-server --help` for the corresponding option n
 | `MATRIX_MAX_SOURCE_MB` | no | `64` | Largest accepted media source, inline or transferred |
 | `MATRIX_DECODE_MEMORY_MB` | no | `48` | Frame memory for one decode or text render. It limits how long an asset can be: a 64x64 canvas at 25 fps fits about 80 seconds in the default. Never more than `MATRIX_ASSET_MEMORY_MB` |
 | `MATRIX_DECODE_TIMEOUT_SECS` | no | `30` | Deadline for one decode |
-| `MATRIX_ASSET_MEMORY_MB` | no | `192` | Memory for stored assets. The oldest are removed to make room for a new one. Running requests may use the same amount again; further requests of 1 MiB or more wait |
+| `MATRIX_ASSET_MEMORY_MB` | no | `192` | Memory for stored assets. The oldest are removed to make room for a new one. Running requests may use the same amount again; further requests over 8 KiB wait |
 
 The width and height must describe the WLED matrix layout. The server reports the
 dimensions returned by WLED but does not currently reconcile a mismatch automatically.

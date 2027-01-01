@@ -121,6 +121,9 @@ impl AssetStore {
 
 pub(crate) const MIB: u64 = 1024 * 1024;
 
+/// What the HTTP library (hyper) allocates to read from each open connection.
+const CONNECTION_BUFFER_BYTES: u64 = 8 * 1024;
+
 /// Default memory for resident normalized assets: eight of the largest one the default
 /// decode memory admits.
 pub const DEFAULT_ASSET_MEMORY_BYTES: u64 = 192 * 1024 * 1024;
@@ -156,7 +159,7 @@ pub struct Engine {
     /// subprocess competing with the playout pump for CPU. One decode per CPU this
     /// process may use; further submissions wait.
     decodes: tokio::sync::Semaphore,
-    /// The asset memory setting again, in MiB, for the bodies of running requests.
+    /// The asset memory setting again, in KiB, for the bodies of running requests.
     requests: tokio::sync::Semaphore,
 }
 
@@ -209,7 +212,7 @@ impl Engine {
             decodes: tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(1, usize::from),
             ),
-            requests: tokio::sync::Semaphore::new(asset_memory_bytes.div_ceil(MIB) as usize),
+            requests: tokio::sync::Semaphore::new(asset_memory_bytes.div_ceil(1024) as usize),
         })
     }
 
@@ -230,14 +233,19 @@ impl Engine {
     }
 
     /// Hold memory for a request body, waiting until it is free. `None` when the body
-    /// alone is larger than the setting. A call under 1 MiB never waits.
+    /// alone is larger than the setting. A body that fits the read buffer its connection
+    /// holds anyway never waits: that covers calls such as status and stop.
     pub async fn reserve_request(&self, bytes: u64) -> Option<tokio::sync::SemaphorePermit<'_>> {
         if bytes > self.asset_memory_bytes {
             return None;
         }
-        let mib = if bytes < MIB { 0 } else { bytes.div_ceil(MIB) };
+        let kib = if bytes <= CONNECTION_BUFFER_BYTES {
+            0
+        } else {
+            bytes.div_ceil(1024)
+        };
         self.requests
-            .acquire_many(u32::try_from(mib).ok()?)
+            .acquire_many(u32::try_from(kib).ok()?)
             .await
             .ok()
     }
@@ -578,7 +586,8 @@ mod tests {
         let engine = engine();
         let all = engine.reserve_request(DEFAULT_ASSET_MEMORY_BYTES).await;
         assert!(all.is_some());
-        let waiting = engine.reserve_request(MIB);
+        // Inline media well under 1 MiB counts as well.
+        let waiting = engine.reserve_request(CONNECTION_BUFFER_BYTES + 1);
         tokio::pin!(waiting);
         let early = tokio::time::timeout(Duration::from_millis(20), &mut waiting).await;
         assert!(early.is_err(), "no memory is free yet");
