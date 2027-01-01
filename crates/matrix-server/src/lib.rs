@@ -4,6 +4,7 @@
 //! stdio. All callers share engine state. Only the optional S3 route verifies a gateway.
 
 pub mod files;
+pub mod identity;
 pub mod mcp;
 pub mod state;
 pub mod tools;
@@ -58,7 +59,7 @@ pub fn router(
                 .route_service("/mcp/agw", service_for(Some(storage.clone())))
                 .layer(axum::middleware::from_fn_with_state(
                     storage,
-                    files::s3::authenticate,
+                    identity::authenticate,
                 )),
         );
     }
