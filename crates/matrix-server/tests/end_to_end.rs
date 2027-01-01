@@ -408,7 +408,7 @@ async fn s3_submission_requires_the_issuing_subject_and_verified_bytes() -> anyh
         .with_access_key_id("fixture")
         .with_secret_access_key("fixture")
         .build()?;
-    let auth = matrix_server::identity::CallerAuth::new("fixture".into(), None)?;
+    let auth = matrix_server::identity::CallerAuth::new("fixture".into(), None).await?;
     let storage = matrix_server::files::s3::Storage::new(api, "media".into(), auth);
     let engine = Engine::new(
         canvas(),

@@ -13,13 +13,8 @@ use jsonwebtoken::{
     Algorithm, AlgorithmFamily, DecodingKey, Validation, decode, decode_header, jwk::JwkSet,
 };
 use serde::Deserialize;
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
-use tokio::{sync::Mutex, time::Instant};
-
-const CACHE_TTL: Duration = Duration::from_mins(1);
-/// A failed refresh is retried after this delay, with or without known keys.
-const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(5);
 
 /// Who signs the tokens, for whom, and where the public keys are.
 #[derive(Clone, Debug)]
@@ -70,16 +65,18 @@ struct Caller {
 }
 
 impl CallerAuth {
-    /// Accept the shared bearer, and signed tokens when they are configured.
-    pub fn new(bearer: String, signed: Option<SignedTokenSettings>) -> reqwest::Result<Self> {
-        Ok(Self {
-            bearer,
-            verifier: signed.map(TokenVerifier::new).transpose()?,
-        })
+    /// Accept the shared bearer, and signed tokens when they are configured. The signing
+    /// keys are loaded here, once; without them this fails.
+    pub async fn new(bearer: String, signed: Option<SignedTokenSettings>) -> anyhow::Result<Self> {
+        let verifier = match signed {
+            Some(settings) => Some(TokenVerifier::load(settings).await?),
+            None => None,
+        };
+        Ok(Self { bearer, verifier })
     }
 
     /// Name the caller, or say why it is refused.
-    async fn identify(&self, headers: &HeaderMap) -> anyhow::Result<Caller> {
+    fn identify(&self, headers: &HeaderMap) -> anyhow::Result<Caller> {
         let token = single(headers, "authorization")?
             .and_then(|value| value.strip_prefix("Bearer "))
             .context("the Authorization header carries no bearer token")?;
@@ -99,7 +96,6 @@ impl CallerAuth {
             .context("the bearer is not the shared key")?;
         let claims = verifier
             .verify(token)
-            .await
             .context("the bearer is neither the shared key nor a valid signed token")?;
         Ok(Caller {
             user: claims.sub,
@@ -126,7 +122,7 @@ pub(crate) async fn authenticate(
     mut request: Request,
     next: Next,
 ) -> Response {
-    match storage.auth.identify(request.headers()).await {
+    match storage.auth.identify(request.headers()) {
         Ok(caller) => {
             tracing::info!(user = %caller.user, program = caller.program, "caller");
             request.extensions_mut().insert(Subject::new(&caller.user));
@@ -158,102 +154,62 @@ struct Program {
     sub: String,
 }
 
-#[derive(Clone)]
 struct TokenVerifier {
     settings: SignedTokenSettings,
-    client: reqwest::Client,
-    cache: Arc<Mutex<Option<CachedKeys>>>,
-}
-
-struct CachedKeys {
-    /// The last successfully fetched key set, used until the next one.
-    keys: Option<JwkSet>,
-    /// Why the last fetch failed, told to callers while there are no keys.
-    failure: String,
-    /// The key service is not contacted again before this time.
-    next_refresh: Instant,
+    /// The issuer's RSA keys by key ID, downloaded once.
+    keys: HashMap<String, DecodingKey>,
 }
 
 impl TokenVerifier {
-    fn new(settings: SignedTokenSettings) -> reqwest::Result<Self> {
-        Ok(Self {
-            settings,
-            client: reqwest::Client::builder()
+    async fn load(settings: SignedTokenSettings) -> anyhow::Result<Self> {
+        let keys = async {
+            let client = reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(5))
-                .build()?,
-            cache: Arc::new(Mutex::new(None)),
-        })
+                .build()?;
+            let request = client.get(settings.jwks_url.clone());
+            let set: JwkSet = request.send().await?.error_for_status()?.json().await?;
+            let usable = set.keys.iter().filter_map(|jwk| {
+                let key = DecodingKey::from_jwk(jwk).ok()?;
+                let id = jwk.common.key_id.clone()?;
+                (key.family() == AlgorithmFamily::Rsa).then_some((id, key))
+            });
+            let keys: HashMap<_, _> = usable.collect();
+            ensure!(!keys.is_empty(), "the answer has no RSA key with a key ID");
+            Ok(keys)
+        }
+        .await
+        .with_context(|| {
+            format!(
+                "signing keys could not be loaded from {}",
+                settings.jwks_url
+            )
+        })?;
+        Ok(Self { settings, keys })
     }
 
     /// Return the claims of a valid token, or the reason to refuse one that is
     /// not RS256 from a published RSA key with the configured issuer, audience
     /// and outermost actor, or that has expired.
-    async fn verify(&self, token: &str) -> anyhow::Result<Claims> {
+    fn verify(&self, token: &str) -> anyhow::Result<Claims> {
         let header = decode_header(token)?;
         ensure!(header.alg == Algorithm::RS256, "the algorithm is not RS256");
         let kid = header.kid.context("the token names no key")?;
-        let keys = self.keys().await?;
-        let key = DecodingKey::from_jwk(keys.find(&kid).context("unknown signing key")?)?;
-        ensure!(
-            key.family() == AlgorithmFamily::Rsa,
-            "the signing key is not RSA"
-        );
+        let key = self
+            .keys
+            .get(&kid)
+            .with_context(|| format!("unknown signing key {kid:?}"))?;
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&[&self.settings.issuer]);
         validation.set_audience(&[&self.settings.audience]);
         validation.set_required_spec_claims(&["iss", "sub", "aud", "exp"]);
         validation.validate_nbf = true;
         validation.leeway = 30;
-        let claims = decode::<Claims>(token, &key, &validation)?.claims;
+        let claims = decode::<Claims>(token, key, &validation)?.claims;
         ensure!(claims.act.sub == self.settings.actor, "wrong actor");
         ensure!(!claims.sub.trim().is_empty(), "the token names no user");
         Ok(claims)
-    }
-
-    async fn keys(&self) -> anyhow::Result<JwkSet> {
-        // Serialize refreshes and space out failed ones too. Unknown key IDs
-        // and an unavailable key service cannot force unbounded requests to it.
-        let mut cache = self.cache.lock().await;
-        if cache
-            .as_ref()
-            .is_none_or(|cached| Instant::now() >= cached.next_refresh)
-        {
-            // Record the retry delay before fetching, so a caller that is
-            // cancelled mid-fetch still spaces out the next attempt. Keep the
-            // last good keys.
-            let previous = cache.take().and_then(|cached| cached.keys);
-            let cached = cache.insert(CachedKeys {
-                keys: previous,
-                failure: "the last fetch was interrupted".into(),
-                next_refresh: Instant::now() + RETRY_AFTER_FAILURE,
-            });
-            let fetched = self.fetch_keys().await;
-            let now = Instant::now();
-            match fetched {
-                Ok(keys) => {
-                    cached.keys = Some(keys);
-                    cached.next_refresh = now + CACHE_TTL;
-                }
-                // A slow failure waits the full delay from when it ended.
-                Err(error) => {
-                    cached.failure = format!("{:#}", anyhow::Error::from(error));
-                    tracing::warn!("signing keys could not be fetched: {}", cached.failure);
-                    cached.next_refresh = now + RETRY_AFTER_FAILURE;
-                }
-            }
-        }
-        let cached = cache.as_ref().context("no signing keys")?;
-        cached
-            .keys
-            .clone()
-            .with_context(|| format!("signing keys could not be fetched: {}", cached.failure))
-    }
-
-    async fn fetch_keys(&self) -> reqwest::Result<JwkSet> {
-        let request = self.client.get(self.settings.jwks_url.clone());
-        request.send().await?.error_for_status()?.json().await
     }
 }
 
@@ -290,44 +246,48 @@ mod tests {
         let jwks = json!({"keys":[{"kty":"RSA","alg":"RS256","use":"sig","kid":"test","n":SIGNING_MODULUS,"e":"AQAB"}]});
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        // The server loads the keys at start-up, so they are served first.
+        let keys =
+            axum::Router::new().route("/jwks", axum::routing::get(|| async { axum::Json(jwks) }));
+        let key_server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let signed_by = |jwks_url: String| SignedTokenSettings {
+            issuer: "https://agw.test".into(),
+            jwks_url: jwks_url.parse().unwrap(),
+            audience: "agw-display".into(),
+            actor: "gateway".into(),
+        };
+        let settings = signed_by(format!("http://{}/jwks", key_server.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(key_server, keys).await.unwrap() });
         let client = object_store::aws::AmazonS3Builder::new()
             .with_bucket_name("media")
             .build()
             .unwrap();
-        let auth = CallerAuth::new(
-            "fixture".into(),
-            Some(SignedTokenSettings {
-                issuer: "https://agw.test".into(),
-                jwks_url: format!("{base}/jwks").parse().unwrap(),
-                audience: "agw-display".into(),
-                actor: "gateway".into(),
-            }),
-        )
-        .unwrap();
+        let auth = CallerAuth::new("fixture".into(), Some(settings))
+            .await
+            .unwrap();
         let storage = Storage::new(client, "media".into(), auth);
         let app = axum::Router::new()
             .route("/mcp/agw", axum::routing::post(|| async { "in" }))
             .layer(axum::middleware::from_fn_with_state(
                 storage.clone(),
                 authenticate,
-            ))
-            .route("/jwks", axum::routing::get(|| async { axum::Json(jwks) }));
+            ));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let identify = async |token: &str, user: Option<&str>| {
+        let identify = |token: &str, user: Option<&str>| {
             let mut headers = HeaderMap::new();
             headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
             if let Some(user) = user {
                 headers.insert("x-forwarded-user", user.parse().unwrap());
             }
-            let caller = storage.auth.identify(&headers).await.unwrap();
+            let caller = storage.auth.identify(&headers).unwrap();
             (caller.user, caller.program)
         };
-        assert_eq!(identify("fixture", None).await, ("shared-key".into(), None));
-        assert_eq!(identify("fixture", Some("bob")).await, ("bob".into(), None));
+        assert_eq!(identify("fixture", None), ("shared-key".into(), None));
+        assert_eq!(identify("fixture", Some("bob")), ("bob".into(), None));
         let signed = signed_token(json!({}));
         assert_eq!(
-            identify(&signed, Some("bob")).await,
+            identify(&signed, Some("bob")),
             ("alice".into(), Some("program".into()))
         );
 
@@ -354,22 +314,16 @@ mod tests {
             assert!(body.ends_with(reason), "{body}");
         }
 
-        // Without any keys, every refusal names why they could not be fetched.
-        let unreachable = CallerAuth::new(
-            "fixture".into(),
-            Some(SignedTokenSettings {
-                issuer: "https://agw.test".into(),
-                jwks_url: "http://127.0.0.1:1/jwks".parse().unwrap(),
-                audience: "agw-display".into(),
-                actor: "gateway".into(),
-            }),
-        )
-        .unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert("authorization", format!("Bearer {signed}").parse().unwrap());
-        for _ in 0..2 {
-            let error = unreachable.identify(&headers).await.err().unwrap();
-            assert!(format!("{error:#}").contains("refused"), "{error:#}");
-        }
+        // Without keys the server does not start, and the error names the address and cause.
+        let unreachable = signed_by("http://127.0.0.1:1/jwks".into());
+        let error = CallerAuth::new("fixture".into(), Some(unreachable))
+            .await
+            .err()
+            .unwrap();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("http://127.0.0.1:1/jwks") && error.contains("refused"),
+            "{error}"
+        );
     }
 }

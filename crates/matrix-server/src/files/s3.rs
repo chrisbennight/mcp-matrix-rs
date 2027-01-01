@@ -34,7 +34,7 @@ impl Subject {
 }
 
 impl Storage {
-    pub fn configure() -> anyhow::Result<Option<Arc<Self>>> {
+    pub async fn configure() -> anyhow::Result<Option<Arc<Self>>> {
         use anyhow::{anyhow, ensure};
         let Some(endpoint) = std::env::var_os("MATRIX_S3_ENDPOINT") else {
             return Ok(None);
@@ -80,7 +80,7 @@ impl Storage {
             .with_virtual_hosted_style_request(false)
             .build()
             .map_err(|e| anyhow!("invalid S3 configuration: {e}"))?;
-        let auth = CallerAuth::new(bearer, SignedTokenSettings::from_env()?)?;
+        let auth = CallerAuth::new(bearer, SignedTokenSettings::from_env()?).await?;
         Ok(Some(Self::new(client, bucket, auth)))
     }
 

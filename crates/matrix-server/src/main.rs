@@ -292,7 +292,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let storage = matrix_server::files::s3::Storage::configure()?;
+    let storage = matrix_server::files::s3::Storage::configure().await?;
     anyhow::ensure!(
         storage.is_none() || files.is_some(),
         "MATRIX_S3_ENDPOINT also needs MATRIX_FILE_PUBLIC_URL, which enables file staging"

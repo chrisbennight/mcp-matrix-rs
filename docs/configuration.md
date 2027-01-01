@@ -101,6 +101,8 @@ To also accept a signed RS256 token on `/mcp/agw`, set `MATRIX_AUTHENTIK_ISSUER`
 `MATRIX_AUTHENTIK_JWKS_URL`, `MATRIX_AUTHENTIK_AUDIENCE` and `MATRIX_AUTHENTIK_ACTOR`.
 They specify the token's `iss`, the address of the issuer's public keys, its `aud` and
 its `act.sub`. The log records the user (`sub`) and the calling program (`act.act.sub`).
+The server downloads the public keys once, at start-up, and exits with the cause if that
+fails. Restart it after the issuer's key is replaced.
 
 For the [draft file extension](https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/de5d3fb0e82cbc6ed3c5f2644704f6d81897106b/specification/draft/file-uploads.md#retry),
 declare upload support on listing and calling `prepare_upload`. Supply the
