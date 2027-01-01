@@ -11,7 +11,7 @@ use axum::{
 };
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation, decode, decode_header,
-    jwk::{AlgorithmParameters, JwkSet, PublicKeyUse},
+    jwk::{AlgorithmParameters, Jwk, KeyAlgorithm, KeyOperations, PublicKeyUse},
 };
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -177,6 +177,36 @@ struct TokenVerifier {
     keys: HashMap<String, DecodingKey>,
 }
 
+#[derive(Deserialize)]
+struct KeySet {
+    keys: Vec<serde_json::Value>,
+}
+
+/// A key and its ID, or the reason it cannot verify RS256 signatures. The marks
+/// for use, operations and algorithm are those of RFC 7517, sections 4.2 to 4.4.
+fn signing_key(jwk: serde_json::Value) -> anyhow::Result<(String, DecodingKey)> {
+    let jwk: Jwk = serde_json::from_value(jwk)?;
+    let marks = &jwk.common;
+    ensure!(
+        matches!(marks.public_key_use, None | Some(PublicKeyUse::Signature)),
+        "its use is not signatures"
+    );
+    ensure!(
+        marks
+            .key_operations
+            .as_ref()
+            .is_none_or(|operations| operations.contains(&KeyOperations::Verify)),
+        "its operations do not include verify"
+    );
+    ensure!(
+        matches!(jwk.algorithm, AlgorithmParameters::RSA(_))
+            && matches!(marks.key_algorithm, None | Some(KeyAlgorithm::RS256)),
+        "it is not for RS256"
+    );
+    let key = DecodingKey::from_jwk(&jwk)?;
+    Ok((jwk.common.key_id.context("it has no key ID")?, key))
+}
+
 impl TokenVerifier {
     async fn load(settings: SignedTokenSettings) -> anyhow::Result<Self> {
         let keys = async {
@@ -186,25 +216,19 @@ impl TokenVerifier {
                 .timeout(Duration::from_secs(5))
                 .build()?;
             let request = client.get(settings.jwks_url.clone());
-            let set: JwkSet = request.send().await?.error_for_status()?.json().await?;
+            let set: KeySet = request.send().await?.error_for_status()?.json().await?;
             let mut keys = HashMap::new();
-            for jwk in &set.keys {
-                // RFC 7517, section 4.2: a key may be marked for another use than signatures.
-                let signs = matches!(
-                    jwk.common.public_key_use,
-                    None | Some(PublicKeyUse::Signature)
-                );
-                if let (true, AlgorithmParameters::RSA(_), Some(id)) =
-                    (signs, &jwk.algorithm, &jwk.common.key_id)
-                {
-                    let key = DecodingKey::from_jwk(jwk)
-                        .with_context(|| format!("key {id:?} cannot be used"))?;
-                    keys.insert(id.clone(), key);
+            let mut unusable = Vec::new();
+            for (index, jwk) in set.keys.into_iter().enumerate() {
+                match signing_key(jwk) {
+                    Ok((id, key)) => drop(keys.insert(id, key)),
+                    Err(error) => unusable.push(format!("key {}: {error:#}", index + 1)),
                 }
             }
             ensure!(
                 !keys.is_empty(),
-                "the answer has no RSA signing key with a key ID"
+                "the answer has no usable RS256 signing key ({})",
+                unusable.join("; ")
             );
             Ok(keys)
         }
@@ -273,7 +297,11 @@ mod tests {
     #[tokio::test]
     async fn the_gateway_endpoint_accepts_the_shared_bearer_or_a_signed_token() {
         let jwks = json!({"keys":[{"kty":"RSA","alg":"RS256","use":"sig","kid":"test","n":SIGNING_MODULUS,"e":"AQAB"},
-            {"kty":"RSA","use":"enc","kid":"encryption","n":SIGNING_MODULUS,"e":"AQAB"}]});
+            {"kty":"RSA","use":"enc","kid":"use","n":SIGNING_MODULUS,"e":"AQAB"},
+            {"kty":"RSA","key_ops":["encrypt"],"kid":"operations","n":SIGNING_MODULUS,"e":"AQAB"},
+            {"kty":"RSA","alg":"RS512","kid":"algorithm","n":SIGNING_MODULUS,"e":"AQAB"},
+            {"kty":"RSA","kid":"malformed","n":"!","e":"AQAB"},
+            {"kty":"unknown","kid":"type"}]});
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         // The server loads the keys at start-up, so they are served first.
@@ -298,7 +326,7 @@ mod tests {
         let keys = &auth.verifier.as_ref().unwrap().keys;
         assert!(
             keys.keys().eq(["test"]),
-            "an encryption key is not a signing key"
+            "only the key for RS256 signatures is used"
         );
         let storage = Storage::new(client, "media".into(), auth);
         let app = axum::Router::new()
