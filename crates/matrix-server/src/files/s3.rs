@@ -1,11 +1,6 @@
 //! Optional uploads for an HTTP gateway that authenticates users.
 use super::*;
-use axum::{
-    extract::{Request, State},
-    http::StatusCode,
-    middleware::Next,
-    response::Response,
-};
+use crate::identity::{CallerAuth, SignedTokenSettings};
 use object_store::{
     ObjectStoreExt,
     aws::{AmazonS3, AmazonS3Builder},
@@ -13,12 +8,11 @@ use object_store::{
     signer::{Method, Signer},
 };
 use serde_json::{Value, json};
-use subtle::ConstantTimeEq;
 
 pub struct Storage {
     client: AmazonS3,
     bucket: String,
-    bearer: String,
+    pub(crate) auth: CallerAuth,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -33,33 +27,10 @@ pub struct Upload {
 #[derive(Clone, Copy)]
 pub struct Subject(pub(super) [u8; 32]);
 
-pub(crate) async fn authenticate(
-    State(storage): State<Arc<Storage>>,
-    mut request: Request,
-    next: Next,
-) -> Result<Response, StatusCode> {
-    let headers = request.headers();
-    let single = |name: &str| {
-        let mut values = headers.get_all(name).iter();
-        let value = values.next()?.to_str().ok()?;
-        values.next().is_none().then_some(value)
-    };
-    let key = single("authorization")
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let user = single("x-forwarded-user").ok_or(StatusCode::UNAUTHORIZED)?;
-    if !bool::from(key.as_bytes().ct_eq(storage.bearer.as_bytes()))
-        || headers.contains_key("x-mcp-identity")
-        || user.is_empty()
-        || user.trim() != user
-        || user.len() > 512
-        || user.contains(',')
-    {
-        return Err(StatusCode::UNAUTHORIZED);
+impl Subject {
+    pub(crate) fn new(user: &str) -> Self {
+        Self(sha256(user.as_bytes()))
     }
-    let subject = Subject(sha256(user.as_bytes()));
-    request.extensions_mut().insert(subject);
-    Ok(next.run(request).await)
 }
 
 impl Storage {
@@ -99,14 +70,15 @@ impl Storage {
             .with_virtual_hosted_style_request(false)
             .build()
             .map_err(|_| anyhow!("invalid S3 configuration"))?;
-        Ok(Some(Self::new(client, bucket, bearer)))
+        let auth = CallerAuth::new(bearer, SignedTokenSettings::from_env()?)?;
+        Ok(Some(Self::new(client, bucket, auth)))
     }
 
-    pub fn new(client: AmazonS3, bucket: String, bearer: String) -> Arc<Self> {
+    pub fn new(client: AmazonS3, bucket: String, auth: CallerAuth) -> Arc<Self> {
         Arc::new(Self {
             client,
             bucket,
-            bearer,
+            auth,
         })
     }
 
