@@ -236,12 +236,19 @@ fn strip_environment(command: &mut Command) {
 /// Read what a child says, to the end, because it blocks on a pipe that nobody empties.
 /// The first and last 4 KiB are kept: the first error and the reason it stopped. A
 /// mark shows where the rest was.
-fn drain_stderr(mut stderr: tokio::process::ChildStderr) -> tokio::task::JoinHandle<String> {
+///
+/// Reading stops at the deadline and keeps what arrived: a process the decoder left
+/// running can hold stderr open after the decoder itself has exited.
+fn drain_stderr(
+    mut stderr: tokio::process::ChildStderr,
+    deadline: tokio::time::Instant,
+) -> tokio::task::JoinHandle<String> {
     tokio::spawn(async move {
         let mut kept = Vec::new();
         let mut chunk = [0u8; 4096];
         let mut cut = false;
-        while let Ok(n @ 1..) = stderr.read(&mut chunk).await {
+        while let Ok(Ok(n @ 1..)) = tokio::time::timeout_at(deadline, stderr.read(&mut chunk)).await
+        {
             kept.extend_from_slice(&chunk[..n]);
             if kept.len() > 8192 {
                 kept.drain(4096..kept.len() - 4096);
@@ -417,7 +424,7 @@ pub(crate) async fn probe_with_argv(
 
     let stdin = child.stdin.take().expect("stdin was piped");
     let mut stdout = child.stdout.take().expect("stdout was piped");
-    let stderr_task = drain_stderr(child.stderr.take().expect("stderr was piped"));
+    let stderr_task = drain_stderr(child.stderr.take().expect("stderr was piped"), deadline);
     let feeder = source.spawn_feeder(stdin, source_bytes);
 
     // The probe answers two questions — frame size and duration — in a few dozen
@@ -574,7 +581,7 @@ pub(crate) async fn run_decoder_until(
 
     // stderr is drained concurrently, so a chatty decoder cannot wedge on a full pipe
     // while the parent is reading stdout.
-    let stderr_task = drain_stderr(stderr);
+    let stderr_task = drain_stderr(stderr, deadline);
 
     let collected = tokio::time::timeout_at(deadline, async {
         // Sized up front to the ceiling plus one read. Growing by extension doubles
@@ -1049,6 +1056,25 @@ mod tests {
                 .iter()
                 .all(|&b| b == 7)
         );
+    }
+
+    #[tokio::test]
+    async fn a_process_holding_stderr_open_does_not_outlast_the_deadline() {
+        // The shell reports its cause and fails; its background child keeps stderr open.
+        let script = "sleep 8 </dev/null >/dev/null & echo broken header >&2; exit 1";
+        let started = std::time::Instant::now();
+        let err = run_decoder_until(
+            &Source::bytes(b""),
+            0,
+            &params(),
+            "sh",
+            &["-c".into(), script.into()],
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect_err("nonzero exit");
+        assert!(err.to_string().contains("broken header"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(6));
     }
 
     /// A scratch file holding `bytes`, removed when the guard drops.
