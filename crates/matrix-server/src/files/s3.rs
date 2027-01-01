@@ -24,12 +24,13 @@ pub struct Upload {
     pub mime_type: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Subject(pub(super) [u8; 32]);
 
 impl Subject {
-    pub(crate) fn new(user: &str) -> Self {
-        Self(sha256(user.as_bytes()))
+    /// A named user is never empty, so a caller without a name shares no subject with one.
+    pub(crate) fn new(user: Option<&str>) -> Self {
+        Self(sha256(user.unwrap_or_default().as_bytes()))
     }
 }
 

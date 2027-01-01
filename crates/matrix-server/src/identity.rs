@@ -10,8 +10,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use jsonwebtoken::{
-    Algorithm, AlgorithmFamily, DecodingKey, Validation, decode, decode_header,
-    jwk::{JwkSet, PublicKeyUse},
+    Algorithm, DecodingKey, Validation, decode, decode_header,
+    jwk::{AlgorithmParameters, JwkSet, PublicKeyUse},
 };
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -60,7 +60,8 @@ pub struct CallerAuth {
 }
 
 struct Caller {
-    user: String,
+    /// Absent when the shared bearer came without a user.
+    user: Option<String>,
     /// The calling program, which only a signed token names.
     program: Option<String>,
 }
@@ -88,13 +89,16 @@ impl CallerAuth {
             );
             // The gateway that holds the shared bearer names the user. A caller
             // without a gateway has only the bearer.
-            let user = single(headers, "x-forwarded-user")?.unwrap_or("shared-key");
+            let user = single(headers, "x-forwarded-user")?;
             ensure!(
-                !user.is_empty() && user.trim() == user && user.len() <= 512 && !user.contains(','),
+                user.is_none_or(|user| !user.is_empty()
+                    && user.trim() == user
+                    && user.len() <= 512
+                    && !user.contains(',')),
                 "X-Forwarded-User is not one user name of at most 512 characters"
             );
             return Ok(Caller {
-                user: user.into(),
+                user: user.map(Into::into),
                 program: None,
             });
         }
@@ -106,7 +110,7 @@ impl CallerAuth {
             .verify(token)
             .context("the bearer is neither the shared key nor a valid signed token")?;
         Ok(Caller {
-            user: claims.sub,
+            user: Some(claims.sub),
             program: claims.act.act.map(|program| program.sub),
         })
     }
@@ -132,8 +136,13 @@ pub(crate) async fn authenticate(
 ) -> Response {
     match storage.auth.identify(request.headers()) {
         Ok(caller) => {
-            tracing::info!(user = %caller.user, program = caller.program, "caller");
-            request.extensions_mut().insert(Subject::new(&caller.user));
+            let user = caller.user.as_deref();
+            tracing::info!(
+                user = user.unwrap_or("shared-key"),
+                program = caller.program,
+                "caller"
+            );
+            request.extensions_mut().insert(Subject::new(user));
             next.run(request).await
         }
         Err(error) => {
@@ -178,17 +187,21 @@ impl TokenVerifier {
                 .build()?;
             let request = client.get(settings.jwks_url.clone());
             let set: JwkSet = request.send().await?.error_for_status()?.json().await?;
-            let usable = set.keys.iter().filter_map(|jwk| {
-                let key = DecodingKey::from_jwk(jwk).ok()?;
-                let id = jwk.common.key_id.clone()?;
+            let mut keys = HashMap::new();
+            for jwk in &set.keys {
                 // RFC 7517, section 4.2: a key may be marked for another use than signatures.
                 let signs = matches!(
                     jwk.common.public_key_use,
                     None | Some(PublicKeyUse::Signature)
                 );
-                (signs && key.family() == AlgorithmFamily::Rsa).then_some((id, key))
-            });
-            let keys: HashMap<_, _> = usable.collect();
+                if let (true, AlgorithmParameters::RSA(_), Some(id)) =
+                    (signs, &jwk.algorithm, &jwk.common.key_id)
+                {
+                    let key = DecodingKey::from_jwk(jwk)
+                        .with_context(|| format!("key {id:?} cannot be used"))?;
+                    keys.insert(id.clone(), key);
+                }
+            }
             ensure!(
                 !keys.is_empty(),
                 "the answer has no RSA signing key with a key ID"
@@ -305,12 +318,13 @@ mod tests {
             let caller = storage.auth.identify(&headers).unwrap();
             (caller.user, caller.program)
         };
-        assert_eq!(identify("fixture", None), ("shared-key".into(), None));
-        assert_eq!(identify("fixture", Some("bob")), ("bob".into(), None));
+        assert_eq!(identify("fixture", None), (None, None));
+        assert!(Subject::new(None) != Subject::new(Some("shared-key")));
+        assert_eq!(identify("fixture", Some("bob")), (Some("bob".into()), None));
         let signed = signed_token(json!({}));
         assert_eq!(
             identify(&signed, Some("bob")),
-            ("alice".into(), Some("program".into()))
+            (Some("alice".into()), Some("program".into()))
         );
 
         let post = async |token: &str| {
