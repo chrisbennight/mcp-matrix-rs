@@ -27,11 +27,11 @@ frame pump reads only fully resident, fully normalized assets; a partially decod
 asset is refused rather than shown degraded.
 
 **Decode is the untrusted boundary.** Media decoders parse complex caller-supplied
-formats. Decode runs out of process under a hard timeout and resource limits, with caps
-on source size, duration, dimensions, and normalized output.
+formats. Decode runs out of process under a hard timeout and resource limits, with
+configurable limits on source size, decode memory, and time.
 
-**Native transfers push media to the server.** Bytes past the
-inline cap never travel in a tool argument. A trusted intermediary asks this server for an
+**Native transfers push media to the server.** Large media
+does not have to travel in a tool argument. A trusted intermediary asks this server for an
 upload authorization, this server mints a single-use descriptor pointing at its own ingest
 route, and the intermediary streams the media there; a later tool call names the staged
 source and gets an ordinary asset. Nothing dereferences a destination an MCP caller chose

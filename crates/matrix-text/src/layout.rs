@@ -20,12 +20,6 @@ use crate::{Clip, GLYPH_PX, TextError, TextStyle, draw_glyph_run, validated_glyp
 use matrix_frame::{Canvas, Frame, FrameError, FrameSequence, Rate, Rgb};
 use thiserror::Error;
 
-/// Most regions one layout may hold.
-///
-/// Bounds validation work (overlap is a pairwise check) and keeps a layout legible on
-/// a panel: even a large multi-panel canvas has no room for more distinct text areas.
-pub const MAX_REGIONS: usize = 16;
-
 /// A region's bounds on the canvas, in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -88,8 +82,8 @@ pub enum RegionBehavior {
     /// Enters fully outside one edge, crosses the rectangle, exits the far edge.
     ///
     /// `speed_px_s` is pixels per second along the dominant axis of travel, sampled
-    /// into the sequence's fixed rate and capped at the rate itself, so consecutive
-    /// frames never skip a pixel of travel. On a diagonal path the on-screen speed
+    /// into the sequence's fixed rate. Above the frame rate, consecutive frames skip
+    /// pixels of travel. On a diagonal path the on-screen speed
     /// along the hypotenuse is accordingly up to √2 faster than the named figure,
     /// and because both axes advance together, text wider than the rectangle is
     /// revealed as a moving band across the block rather than whole characters at
@@ -117,9 +111,6 @@ pub enum LayoutError {
     #[error("layout has no regions")]
     NoRegions,
 
-    #[error("layout has {actual} regions, limit is {limit}")]
-    TooManyRegions { actual: usize, limit: usize },
-
     #[error("region {region} has a zero-size rectangle")]
     RectDegenerate { region: usize },
 
@@ -140,12 +131,8 @@ pub enum LayoutError {
     )]
     ScrollOverflow { region: usize },
 
-    #[error("region {region}: scroll speed {speed} is outside 1..={limit}")]
-    BadSpeed {
-        region: usize,
-        speed: u16,
-        limit: u16,
-    },
+    #[error("region {region}: scroll speed must be at least 1")]
+    BadSpeed { region: usize },
 
     #[error("region {region}: phase {phase} is outside 0..=999 thousandths of a cycle")]
     BadPhase { region: usize, phase: u16 },
@@ -164,7 +151,6 @@ impl LayoutError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NoRegions => "matrix_layout_no_regions",
-            Self::TooManyRegions { .. } => "matrix_layout_too_many_regions",
             Self::RectDegenerate { .. } => "matrix_layout_rect_degenerate",
             Self::RectOutOfBounds { .. } => "matrix_layout_rect_out_of_bounds",
             Self::Text { source, .. } => source.code(),
@@ -253,13 +239,6 @@ pub fn render_layout(
     if regions.is_empty() {
         return Err(LayoutError::NoRegions);
     }
-    if regions.len() > MAX_REGIONS {
-        return Err(LayoutError::TooManyRegions {
-            actual: regions.len(),
-            limit: MAX_REGIONS,
-        });
-    }
-
     let mut prepared = Vec::with_capacity(regions.len());
     for (index, region) in regions.iter().enumerate() {
         prepared.push(prepare_region(index, region, canvas, rate)?);
@@ -489,16 +468,8 @@ fn prepare_region(
             if overflows {
                 return Err(LayoutError::ScrollOverflow { region: index });
             }
-            // Capped at the frame rate so the step never exceeds one pixel per
-            // frame — the same pacing the plain marquee fixes by construction; a
-            // faster step under-samples glyph strokes into shimmer.
-            let max_speed = rate.fps();
-            if !(1..=max_speed).contains(&speed_px_s) {
-                return Err(LayoutError::BadSpeed {
-                    region: index,
-                    speed: speed_px_s,
-                    limit: max_speed,
-                });
+            if speed_px_s == 0 {
+                return Err(LayoutError::BadSpeed { region: index });
             }
             // Start fully outside the entry edge; the delta carries the block fully
             // past the far edge, so frame zero and the final frame draw nothing.
@@ -567,7 +538,6 @@ fn fill_rect(frame: &mut Frame, rect: Rect, color: Rgb) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MAX_TEXT_CHARS;
 
     fn canvas() -> Canvas {
         Canvas::new(64, 64).expect("valid")
@@ -876,28 +846,6 @@ mod tests {
     }
 
     #[test]
-    fn too_many_regions_are_refused() {
-        // Seventeen 8x8 rects tiled without overlap, each holding one scale-1
-        // character that genuinely fits — every region passes validation on its
-        // own, so the refusal can only come from the count.
-        let regions: Vec<RegionSpec> = (0..17u16)
-            .map(|i| RegionSpec {
-                style: TextStyle {
-                    scale: 1,
-                    ..TextStyle::default()
-                },
-                ..fixed(rect((i % 8) * 8, (i / 8) * 8, 8, 8), ".")
-            })
-            .collect();
-        for region in &regions[..2] {
-            render_layout(std::slice::from_ref(region), canvas(), rate(), 1_500)
-                .expect("each region is individually valid");
-        }
-        let err = render_layout(&regions, canvas(), rate(), 1_500).expect_err("too many");
-        assert_eq!(err.code(), "matrix_layout_too_many_regions");
-    }
-
-    #[test]
     fn a_zero_size_rect_is_refused() {
         let err = render_layout(&[fixed(rect(0, 0, 0, 16), "HI")], canvas(), rate(), 1_500)
             .expect_err("degenerate");
@@ -945,22 +893,25 @@ mod tests {
     }
 
     #[test]
-    fn scroll_speed_outside_the_bounds_is_refused() {
-        // The ceiling is the frame rate: anything past one pixel per frame skips
-        // travel between consecutive frames.
-        for speed in [0u16, rate().fps() + 1] {
+    fn a_scroll_speed_above_the_frame_rate_is_accepted_and_zero_is_not() {
+        let at = |speed_px_s| {
             let region = RegionSpec {
                 behavior: RegionBehavior::Scroll {
                     path: ScrollPath::LeftToRight,
                     direction: ScrollDirection::Normal,
-                    speed_px_s: speed,
+                    speed_px_s,
                     cadence: Cadence::Once,
                 },
                 ..fixed(rect(0, 0, 64, 16), "HI")
             };
-            let err = render_layout(&[region], canvas(), rate(), 1_500).expect_err("bad speed");
-            assert_eq!(err.code(), "matrix_layout_bad_speed");
-        }
+            render_layout(&[region], canvas(), rate(), 1_500)
+        };
+        assert_eq!(
+            at(0).expect_err("no motion").code(),
+            "matrix_layout_bad_speed"
+        );
+        let (paced, fast) = (at(rate().fps()), at(rate().fps() * 4));
+        assert!(fast.expect("fast").len() < paced.expect("paced").len());
     }
 
     #[test]
@@ -1074,22 +1025,12 @@ mod tests {
 
     #[test]
     fn per_region_text_refusals_reuse_the_text_codes() {
-        let cases: [(RegionSpec, &str); 3] = [
+        let cases: [(RegionSpec, &str); 2] = [
             (fixed(rect(0, 0, 64, 16), ""), "matrix_text_empty"),
             (
                 RegionSpec {
                     style: TextStyle {
-                        scale: 1,
-                        ..TextStyle::default()
-                    },
-                    ..fixed(rect(0, 0, 64, 16), &"x".repeat(MAX_TEXT_CHARS + 1))
-                },
-                "matrix_text_too_long",
-            ),
-            (
-                RegionSpec {
-                    style: TextStyle {
-                        scale: 5,
+                        scale: 0,
                         ..TextStyle::default()
                     },
                     ..fixed(rect(0, 0, 64, 16), "HI")

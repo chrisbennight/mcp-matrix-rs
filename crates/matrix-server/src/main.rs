@@ -13,6 +13,8 @@ use matrix_server::state::{Engine, run_device_poller};
 use std::net::SocketAddr;
 use std::time::Duration;
 
+const MIB: u64 = 1024 * 1024;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "matrix-server",
@@ -59,7 +61,7 @@ struct Args {
     #[arg(
         long,
         env = "MATRIX_DECODER_ADDRESS_SPACE_MB",
-        default_value_t = matrix_media::Limits::default().decoder_address_space_bytes / (1024 * 1024)
+        default_value_t = matrix_media::Limits::default().decoder_address_space_bytes / MIB
     )]
     decoder_address_space_mb: u64,
 
@@ -105,9 +107,38 @@ struct Args {
     #[arg(long, env = "MATRIX_FILE_TTL_SECS", default_value_t = 300)]
     file_ttl_secs: u64,
 
-    /// Ceiling on authorizations and staged transfers outstanding at once.
-    #[arg(long, env = "MATRIX_FILE_MAX_STAGED", default_value_t = 4)]
-    file_max_staged: usize,
+    /// Largest source accepted, in MiB, inline or transferred.
+    #[arg(
+        long,
+        env = "MATRIX_MAX_SOURCE_MB",
+        default_value_t = matrix_media::Limits::default().max_source_bytes / MIB
+    )]
+    max_source_mb: u64,
+
+    /// Memory, in MiB, one decode or text render may use for frames. It bounds the
+    /// length of an asset: half of it holds the finished frames.
+    #[arg(
+        long,
+        env = "MATRIX_DECODE_MEMORY_MB",
+        default_value_t = matrix_media::Limits::default().max_normalized_bytes / MIB
+    )]
+    decode_memory_mb: u64,
+
+    /// Deadline for one decode, in seconds.
+    #[arg(
+        long,
+        env = "MATRIX_DECODE_TIMEOUT_SECS",
+        default_value_t = matrix_media::Limits::default().decode_timeout.as_secs()
+    )]
+    decode_timeout_secs: u64,
+
+    /// Memory, in MiB, for held assets. The oldest assets make room for new ones.
+    #[arg(
+        long,
+        env = "MATRIX_ASSET_MEMORY_MB",
+        default_value_t = matrix_server::state::DEFAULT_ASSET_MEMORY_BYTES / MIB
+    )]
+    asset_memory_mb: u64,
 
     /// Probe a running instance on loopback and exit 0 or 1.
     #[arg(long)]
@@ -121,24 +152,19 @@ struct Args {
     stdio: bool,
 }
 
-/// Resolve the decode bounds from the operator's configuration.
-///
-/// Only the address-space ceiling is configurable: it is the one bound that depends on
-/// the host FFmpeg runs on rather than on the canvas or the media.
-fn media_limits(args: &Args) -> Result<matrix_media::Limits> {
-    let decoder_address_space_bytes = args
-        .decoder_address_space_mb
-        .checked_mul(1024 * 1024)
-        .with_context(|| {
-            format!(
-                "decoder address space {} MiB overflows",
-                args.decoder_address_space_mb
-            )
-        })?;
+fn mebibytes(value: u64) -> Result<u64> {
+    value
+        .checked_mul(MIB)
+        .with_context(|| format!("{value} MiB overflows"))
+}
 
+/// Resolve the decode bounds from the operator's configuration.
+fn media_limits(args: &Args) -> Result<matrix_media::Limits> {
     Ok(matrix_media::Limits {
-        decoder_address_space_bytes,
-        ..matrix_media::Limits::default()
+        max_source_bytes: mebibytes(args.max_source_mb)?,
+        max_normalized_bytes: mebibytes(args.decode_memory_mb)?,
+        decode_timeout: Duration::from_secs(args.decode_timeout_secs),
+        decoder_address_space_bytes: mebibytes(args.decoder_address_space_mb)?,
     })
 }
 
@@ -183,7 +209,15 @@ async fn main() -> Result<()> {
     )
     .context("WLED base URL")?;
 
-    let engine = Engine::with_media_limits(canvas, rate, wled, args.ddp_addr, media_limits(&args)?);
+    let limits = media_limits(&args)?;
+    let engine = Engine::with_limits(
+        canvas,
+        rate,
+        wled,
+        args.ddp_addr,
+        limits,
+        mebibytes(args.asset_memory_mb)?,
+    );
 
     // Without this the reported framerate never changes and rate adaptation has nothing
     // to adapt to. It is part of the running server, not a diagnostic.
@@ -216,10 +250,9 @@ async fn main() -> Result<()> {
                 public_origin: origin.clone(),
                 staging_dir: args.file_staging_dir.clone(),
                 ttl: Duration::from_secs(args.file_ttl_secs),
-                max_staged: args.file_max_staged,
                 // The decoder's own ceiling, so an over-size transfer is refused when it
                 // is authorized rather than after it has been moved.
-                max_source_bytes: matrix_media::Limits::default().max_source_bytes,
+                max_source_bytes: limits.max_source_bytes,
             })
             .await
             .context("preparing the transfer staging directory")?;
@@ -261,7 +294,7 @@ async fn main() -> Result<()> {
     let storage = matrix_server::files::s3::Storage::configure()?;
     anyhow::ensure!(
         storage.is_none() || files.is_some(),
-        "S3 requires the file staging plane"
+        "MATRIX_S3_ENDPOINT also needs MATRIX_FILE_PUBLIC_URL, which enables file staging"
     );
     let app = matrix_server::router(
         engine.clone(),
@@ -330,42 +363,6 @@ mod tests {
             .expect("limits resolve");
 
         assert_eq!(limits.decoder_address_space_bytes, 6144 * 1024 * 1024);
-    }
-
-    /// The ceiling has to clear FFmpeg's own startup reservation, not just the frames
-    /// it decodes: worker threads are sized from the host's CPU count and each costs a
-    /// 64 MiB arena, so a bound covering only an admissible frame refuses every scaled
-    /// source on an ordinary host. Measured against an eight-core host, which is what
-    /// the default targets.
-    #[test]
-    fn default_ceiling_clears_startup_reservation_not_just_the_largest_frame() {
-        let limits = matrix_media::Limits::default();
-        let largest_frame =
-            u64::from(limits.max_source_dimension) * u64::from(limits.max_source_dimension) * 3;
-
-        assert!(
-            limits.decoder_address_space_bytes >= 2 * 1024 * 1024 * 1024,
-            "ceiling {} is below what an eight-core host needs to initialize FFmpeg",
-            limits.decoder_address_space_bytes
-        );
-        assert!(
-            limits.decoder_address_space_bytes > largest_frame * 4,
-            "ceiling {} leaves no room beyond the largest admissible frame ({largest_frame})",
-            limits.decoder_address_space_bytes
-        );
-    }
-
-    /// A ceiling that admits a frame beyond `max_source_dimension` would make the limit
-    /// decorative — the refusal it exists for has to stay reachable.
-    #[test]
-    fn ceiling_still_refuses_a_frame_beyond_the_admitted_dimension() {
-        let limits = matrix_media::Limits::default();
-        let pathological = 30_000u64 * 30_000 * 3;
-
-        assert!(
-            pathological > limits.decoder_address_space_bytes,
-            "a {pathological}-byte frame must not fit under the ceiling"
-        );
     }
 
     #[test]

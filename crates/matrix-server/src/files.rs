@@ -50,17 +50,18 @@ const TOKEN_BYTES: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum FileError {
-    #[error("no upload authorization matches that reference")]
+    #[error(
+        "nothing matches that reference: it was never issued, was already used, or has expired"
+    )]
     UnknownTicket,
 
-    #[error("the transfer credential is not valid for this authorization")]
+    #[error(
+        "that reference was issued with another credential, to another caller or for other arguments"
+    )]
     BadCredential,
 
-    #[error("the upload window has closed")]
+    #[error("that reference has expired")]
     Expired,
-
-    #[error("{staged} sources are already staged; consume or expire one first")]
-    TooManyStaged { staged: usize },
 
     #[error("declared size {declared} is over the {limit}-byte source ceiling")]
     DeclaredTooLarge { declared: u64, limit: u64 },
@@ -70,6 +71,9 @@ pub enum FileError {
 
     #[error("the transfer's digest does not match the declared digest")]
     DigestMismatch,
+
+    #[error("the declared digest is not a SHA-256 value in the documented encoding")]
+    BadDigest,
 
     #[error("unsupported digest algorithm {0:?}")]
     UnsupportedDigest(String),
@@ -84,26 +88,12 @@ impl FileError {
             Self::UnknownTicket => "matrix_file_unknown_ticket",
             Self::BadCredential => "matrix_file_bad_credential",
             Self::Expired => "matrix_file_expired",
-            Self::TooManyStaged { .. } => "matrix_file_too_many_staged",
             Self::DeclaredTooLarge { .. } => "matrix_file_declared_too_large",
             Self::SizeMismatch { .. } => "matrix_file_size_mismatch",
             Self::DigestMismatch => "matrix_file_digest_mismatch",
+            Self::BadDigest => "matrix_file_bad_digest",
             Self::UnsupportedDigest(_) => "matrix_file_unsupported_digest",
             Self::Staging(_) => "matrix_file_staging_failed",
-        }
-    }
-
-    /// The code the ingest route puts on the wire.
-    ///
-    /// Every way of failing to present valid authority collapses to one value. The
-    /// internal codes stay distinct for the operator's log, but a caller must not be
-    /// able to tell a live authorization it guessed wrong from one that never existed,
-    /// was already used, or has expired — each of those answers is an oracle for which
-    /// identifiers are real.
-    pub fn public_code(&self) -> &'static str {
-        match self {
-            Self::UnknownTicket | Self::BadCredential | Self::Expired => "matrix_file_unauthorized",
-            other => other.code(),
         }
     }
 
@@ -112,11 +102,12 @@ impl FileError {
         use axum::http::StatusCode;
         match self {
             Self::UnknownTicket | Self::BadCredential | Self::Expired => StatusCode::FORBIDDEN,
-            Self::TooManyStaged { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::DeclaredTooLarge { .. } | Self::SizeMismatch { .. } => {
                 StatusCode::PAYLOAD_TOO_LARGE
             }
-            Self::DigestMismatch | Self::UnsupportedDigest(_) => StatusCode::BAD_REQUEST,
+            Self::DigestMismatch | Self::BadDigest | Self::UnsupportedDigest(_) => {
+                StatusCode::BAD_REQUEST
+            }
             Self::Staging(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -230,36 +221,6 @@ struct Ticket {
     published: std::sync::atomic::AtomicBool,
 }
 
-/// Holds an in-flight slot for exactly as long as its transfer runs.
-///
-/// The release is in `Drop` rather than on the return path because a transfer can end
-/// without returning: an HTTP request future is dropped when its client disconnects, and
-/// the sweeper deliberately leaves in-flight entries alone so it cannot unlink a partial
-/// still being written. Anything that leaked here would leak until the process restarted.
-struct InFlight {
-    tickets: Arc<Mutex<HashMap<String, TicketState>>>,
-    id: String,
-}
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        if let Ok(mut tickets) = self.tickets.lock() {
-            tickets.remove(&self.id);
-        }
-    }
-}
-
-/// Whether an authorization is waiting for its transfer or already running one.
-///
-/// Both occupy a slot. An in-flight transfer that vanished from this map would be
-/// counted by nothing while still holding a partial file and a connection.
-enum TicketState {
-    /// Boxed: an in-flight slot carries no data, and an unboxed ticket would make every
-    /// entry in the map the size of the largest one.
-    Idle(Box<Ticket>),
-    InFlight,
-}
-
 impl Drop for Ticket {
     /// An authorization that never completed leaves nothing behind.
     ///
@@ -287,13 +248,6 @@ pub struct Staged {
     pub media_type: String,
     pub bytes: u64,
     staged_at: Instant,
-    /// Held from the moment a tool call takes this out of the plane until its file is
-    /// gone. Between those points the entry is in no map, and without this the bytes
-    /// would be counted by nothing while a submission queued for a decode slot — which
-    /// is exactly the accounting hole the ticket's in-flight state closes on the other
-    /// side. A counter rather than a handle to the plane, so there is no reference cycle
-    /// and `Drop` needs no async.
-    consuming: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl Staged {
@@ -303,20 +257,9 @@ impl Staged {
 }
 
 impl Drop for Staged {
-    /// The slot is released even if the unlink failed, and the failure is logged.
-    ///
-    /// Holding the slot back instead would turn a transient filesystem error into a
-    /// permanent loss of capacity: nothing ever retries a `Drop`, so the slot would stay
-    /// occupied by a file that may well be gone, and enough of those would wedge the
-    /// plane until a restart. Releasing keeps the plane working and bounds the damage to
-    /// disk the operator can see — which is why the failure is worth a log line rather
-    /// than silence, since it is the only signal that staging is not reclaiming space.
     fn drop(&mut self) {
         if let Err(e) = std::fs::remove_file(&self.path) {
             tracing::warn!(error = %e, "could not remove a staged file");
-        }
-        if let Some(consuming) = &self.consuming {
-            consuming.fetch_sub(1, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -328,7 +271,6 @@ pub struct FileConfig {
     pub public_origin: String,
     pub staging_dir: PathBuf,
     pub ttl: Duration,
-    pub max_staged: usize,
     /// The decoder's own source ceiling, so an over-size transfer is refused at
     /// authorization rather than after it has been moved.
     pub max_source_bytes: u64,
@@ -336,11 +278,8 @@ pub struct FileConfig {
 
 pub struct FilePlane {
     config: FileConfig,
-    tickets: Arc<Mutex<HashMap<String, TicketState>>>,
+    tickets: Mutex<HashMap<String, Ticket>>,
     staged: Mutex<HashMap<String, Staged>>,
-    /// Sources taken by a tool call whose files still exist. Counted alongside the maps,
-    /// so the ceiling bounds bytes on disk rather than bytes in a map.
-    consuming: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Reject anything that is not a bare origin.
@@ -431,9 +370,8 @@ impl FilePlane {
 
         Ok(Arc::new(Self {
             config,
-            tickets: Arc::new(Mutex::new(HashMap::new())),
+            tickets: Mutex::new(HashMap::new()),
             staged: Mutex::new(HashMap::new()),
-            consuming: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }))
     }
 
@@ -485,9 +423,7 @@ impl FilePlane {
             None => None,
             Some(digest) => {
                 if !digest.algorithm.eq_ignore_ascii_case("sha-256") {
-                    return Err(FileError::UnsupportedDigest(
-                        digest.algorithm.chars().take(24).collect(),
-                    ));
+                    return Err(FileError::UnsupportedDigest(digest.algorithm.clone()));
                 }
                 Some(decode_digest(&digest.value)?)
             }
@@ -522,23 +458,10 @@ impl FilePlane {
             published: std::sync::atomic::AtomicBool::new(false),
         };
 
-        // Counted and inserted without releasing the lock in between. Checking the
-        // ceiling and then re-acquiring would let concurrent authorizations all observe
-        // the same pre-insert count and all pass, which is how a bound on outstanding
-        // work turns into no bound at all. Lock order is tickets-then-staged everywhere.
-        {
-            let mut tickets = self.tickets.lock().expect("transfer state lock");
-            let staged = self.staged.lock().expect("transfer state lock");
-            let outstanding = tickets.len()
-                + staged.len()
-                + self.consuming.load(std::sync::atomic::Ordering::Acquire);
-            if outstanding >= self.config.max_staged {
-                return Err(FileError::TooManyStaged {
-                    staged: outstanding,
-                });
-            }
-            tickets.insert(upload_id.clone(), TicketState::Idle(Box::new(ticket)));
-        }
+        self.tickets
+            .lock()
+            .expect("transfer state lock")
+            .insert(upload_id.clone(), ticket);
 
         Ok((upload_id, staged_id))
     }
@@ -583,43 +506,22 @@ impl FilePlane {
         })
     }
 
-    /// Claim an authorization, verifying the credential before taking it in flight.
+    /// Take an authorization out of the map, verifying the credential first.
     ///
-    /// Look-up, verification, and the transition happen under one lock, so two concurrent
+    /// Look-up, verification, and removal happen under one lock, so two concurrent
     /// transfers cannot both claim one authorization and a wrong credential cannot burn
     /// one.
-    ///
-    /// The entry is left behind as [`TicketState::InFlight`] rather than removed. A
-    /// removed entry would be counted by nothing while its transfer was still running,
-    /// so a caller could authorize, begin a slow upload to free the slot, and repeat —
-    /// accumulating partial files and connections that `max_staged` was supposed to
-    /// bound.
-    fn claim(&self, id: &str, authority: Authority) -> Result<(Ticket, InFlight), FileError> {
+    fn claim(&self, id: &str, authority: Authority) -> Result<Ticket, FileError> {
         let mut tickets = self.tickets.lock().expect("transfer state lock");
-        let Some(TicketState::Idle(ticket)) = tickets.get(id) else {
-            // A transfer already in flight is not claimable twice, and says the same
-            // thing to a caller as one that never existed.
-            return Err(FileError::UnknownTicket);
-        };
-
+        let ticket = tickets.get(id).ok_or(FileError::UnknownTicket)?;
         if !ticket.authority.matches(&authority) {
             return Err(FileError::BadCredential);
         }
+        let ticket = tickets.remove(id).ok_or(FileError::UnknownTicket)?;
         if Instant::now() > ticket.expires_at {
-            tickets.remove(id);
             return Err(FileError::Expired);
         }
-
-        match tickets.insert(id.to_string(), TicketState::InFlight) {
-            Some(TicketState::Idle(ticket)) => Ok((
-                *ticket,
-                InFlight {
-                    tickets: self.tickets.clone(),
-                    id: id.to_string(),
-                },
-            )),
-            _ => unreachable!("the idle ticket was matched under this lock"),
-        }
+        Ok(ticket)
     }
 
     /// Receive one transfer's bytes and stage them if they are what was declared.
@@ -637,19 +539,21 @@ impl FilePlane {
         S: futures_util::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
         E: std::fmt::Display,
     {
-        // `_slot` releases the in-flight marker when it drops, which happens however this
-        // function ends — returning, timing out, or being cancelled because the client
-        // disconnected. Releasing it explicitly on the return path would skip the
-        // cancellation case entirely, and a cancelled upload would hold one of a very
-        // small number of slots until the process restarted.
-        let (ticket, _slot) = self.claim(id, Authority::Native(sha256(credential.as_bytes())))?;
+        let ticket = self.claim(id, Authority::Native(sha256(credential.as_bytes())))?;
 
         // Bounded in time as well as in bytes. A transfer that stalls without
         // disconnecting is not cancelled by anything, so the same window that expires an
         // unused authorization applies here.
         tokio::time::timeout(self.config.ttl, self.stream_into(&ticket, chunks))
             .await
-            .unwrap_or(Err(FileError::Expired))
+            .unwrap_or_else(|_| Err(self.stalled()))
+    }
+
+    fn stalled(&self) -> FileError {
+        FileError::Staging(format!(
+            "the transfer took longer than MATRIX_FILE_TTL_SECS ({} s)",
+            self.config.ttl.as_secs()
+        ))
     }
 
     async fn stream_into<S, E>(&self, ticket: &Ticket, mut chunks: S) -> Result<(), FileError>
@@ -724,7 +628,6 @@ impl FilePlane {
                 media_type: ticket.media_type.clone(),
                 bytes: written,
                 staged_at: Instant::now(),
-                consuming: None,
             },
         );
         // From here the staged source owns the file, so the ticket's drop must leave it.
@@ -737,46 +640,32 @@ impl FilePlane {
     /// Consume a staged source by the URI this server minted for it.
     ///
     /// Single-use: the entry is removed, so a reference cannot be replayed to decode the
-    /// same bytes twice or to outlive the call that named it. Returns `None` for anything
-    /// this plane did not stage, which is what makes an unrecognised reference a refusal
-    /// rather than a lookup somewhere else.
-    pub async fn take(&self, uri: &str) -> Option<Staged> {
-        self.take_for(uri, None).await
+    /// same bytes twice or to outlive the call that named it.
+    pub(crate) fn take_for(
+        &self,
+        uri: &str,
+        subject: Option<s3::Subject>,
+    ) -> Result<Staged, FileError> {
+        let id = uri
+            .strip_prefix(STAGED_PREFIX)
+            .ok_or(FileError::UnknownTicket)?;
+        let mut entries = self.staged.lock().expect("transfer state lock");
+        let staged = entries.get(id).ok_or(FileError::UnknownTicket)?;
+        if staged.owner != subject.map(|s| s.0) {
+            return Err(FileError::BadCredential);
+        }
+        let staged = entries.remove(id).ok_or(FileError::UnknownTicket)?;
+        // Checked here rather than left to the sweeper, which would leave the reference
+        // usable for up to a sweep interval past its window.
+        if Instant::now().saturating_duration_since(staged.staged_at) > self.config.ttl {
+            return Err(FileError::Expired);
+        }
+        Ok(staged)
     }
 
-    pub(crate) async fn take_for(&self, uri: &str, subject: Option<s3::Subject>) -> Option<Staged> {
-        let id = uri.strip_prefix(STAGED_PREFIX)?;
-        let ttl = self.config.ttl;
-
-        let mut staged = {
-            // The hand-off happens under the staged lock, so anyone counting sees either
-            // the map entry or the raised counter and never a gap between them. Releasing
-            // first would let a concurrent authorization observe neither and admit work
-            // past the ceiling.
-            let mut entries = self.staged.lock().expect("transfer state lock");
-            if entries.get(id)?.owner != subject.map(|s| s.0) {
-                return None;
-            }
-            let staged = entries.remove(id)?;
-
-            // Checked here rather than left to the sweeper. This reference is the only
-            // thing authorizing consumption, so "expiring" has to be a fact about
-            // redeeming it; enforcing it on a 30-second cycle would leave it usable for
-            // up to that long past its window. Removing the expired entry on the way
-            // out lets its file go with it.
-            if Instant::now().saturating_duration_since(staged.staged_at) > ttl {
-                return None;
-            }
-
-            self.consuming
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-            staged
-        };
-
-        // Keeps occupying the ceiling until its file is gone: a submission can queue for
-        // a decode slot for a long time, and the bytes are on disk for all of it.
-        staged.consuming = Some(self.consuming.clone());
-        Some(staged)
+    #[cfg(test)]
+    pub async fn take(&self, uri: &str) -> Option<Staged> {
+        self.take_for(uri, None).ok()
     }
 
     /// Drop authorizations and staged bytes that outlived their window.
@@ -789,12 +678,7 @@ impl FilePlane {
         self.tickets
             .lock()
             .expect("transfer state lock")
-            .retain(|_, state| match state {
-                // An in-flight transfer is bounded by its own receive deadline, not by this
-                // sweep: collecting it here would unlink a partial file still being written.
-                TicketState::InFlight => true,
-                TicketState::Idle(ticket) => now <= ticket.expires_at,
-            });
+            .retain(|_, ticket| now <= ticket.expires_at);
         self.staged
             .lock()
             .expect("transfer state lock")
@@ -802,11 +686,10 @@ impl FilePlane {
     }
 
     #[cfg(test)]
-    pub async fn buckets(&self) -> (usize, usize, usize) {
+    pub async fn buckets(&self) -> (usize, usize) {
         (
             self.tickets.lock().expect("transfer state lock").len(),
             self.staged.lock().expect("transfer state lock").len(),
-            self.consuming.load(std::sync::atomic::Ordering::Acquire),
         )
     }
 }
@@ -815,8 +698,8 @@ fn decode_digest(value: &str) -> Result<[u8; 32], FileError> {
     use base64::Engine as _;
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(value)
-        .map_err(|_| FileError::DigestMismatch)?;
-    raw.try_into().map_err(|_| FileError::DigestMismatch)
+        .map_err(|_| FileError::BadDigest)?;
+    raw.try_into().map_err(|_| FileError::BadDigest)
 }
 
 /// Clear anything a previous process left in the staging directory.
@@ -824,8 +707,7 @@ fn decode_digest(value: &str) -> Result<[u8; 32], FileError> {
 /// Every file here belongs to a ticket or a staged source, and both live only in memory.
 /// A process that exits without unwinding — SIGTERM, a crash, a container stop — runs no
 /// `Drop`, so its partials and unconsumed transfers survive with nothing left that knows
-/// about them: invisible to the sweeper, uncounted against the ceiling, and never
-/// removed. The next start is the only moment that can reclaim them.
+/// about them: invisible to the sweeper and never removed. The next start is the only moment that can reclaim them.
 ///
 /// This makes the directory exclusive to one server instance. Two processes sharing one
 /// would delete each other's work in progress, and nothing here coordinates them.
@@ -925,7 +807,8 @@ async fn ingest(
     let Some(credential) = presented_credential(&headers) else {
         return refusal(
             StatusCode::FORBIDDEN,
-            FileError::BadCredential.public_code(),
+            FileError::BadCredential.code(),
+            &format!("the {TRANSFER_CREDENTIAL_HEADER} header is missing or not plain text"),
         );
     };
 
@@ -939,18 +822,17 @@ async fn ingest(
         // No body, and deliberately nothing about where the bytes went.
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {
-            // The operator's log keeps the precise reason; the caller gets the bounded one.
-            tracing::warn!(code = e.code(), "refused a transfer");
-            refusal(e.http_status(), e.public_code())
+            tracing::warn!(code = e.code(), "refused a transfer: {e}");
+            refusal(e.http_status(), e.code(), &e.to_string())
         }
     }
 }
 
-/// A bounded, machine-readable refusal. The stable contract is the code, and no refusal
-/// carries a storage path, an identifier, or any part of a credential.
-fn refusal(status: axum::http::StatusCode, code: &str) -> axum::response::Response {
+/// The stable contract is the code; the message says what went wrong.
+fn refusal(status: axum::http::StatusCode, code: &str, message: &str) -> axum::response::Response {
     use axum::response::IntoResponse as _;
-    (status, axum::Json(serde_json::json!({ "error": code }))).into_response()
+    let body = serde_json::json!({ "error": code, "message": message });
+    (status, axum::Json(body)).into_response()
 }
 
 fn presented_credential(headers: &axum::http::HeaderMap) -> Option<&str> {
@@ -989,7 +871,6 @@ mod tests {
             public_origin: "https://panel.example".into(),
             staging_dir: scratch(name),
             ttl: Duration::from_secs(300),
-            max_staged: 4,
             max_source_bytes,
         })
         .await
@@ -1075,7 +956,6 @@ mod tests {
             public_origin: "http://matrix-mcp:8080".into(),
             staging_dir: scratch("plaintext-descriptor"),
             ttl: Duration::from_secs(300),
-            max_staged: 4,
             max_source_bytes: 1024,
         })
         .await
@@ -1243,20 +1123,7 @@ mod tests {
             .await
             .expect_err("over the source ceiling");
         assert_eq!(err.code(), "matrix_file_declared_too_large");
-        assert_eq!(plane.buckets().await, (0, 0, 0), "nothing was minted");
-    }
-
-    #[tokio::test]
-    async fn outstanding_transfers_are_bounded() {
-        let plane = plane("bounded", 1024).await;
-        for _ in 0..4 {
-            plane.authorize_upload(params(4, None)).await.expect("ok");
-        }
-        let err = plane
-            .authorize_upload(params(4, None))
-            .await
-            .expect_err("at the ceiling");
-        assert_eq!(err.code(), "matrix_file_too_many_staged");
+        assert_eq!(plane.buckets().await, (0, 0), "nothing was minted");
     }
 
     #[tokio::test]
@@ -1281,7 +1148,6 @@ mod tests {
             public_origin: "https://panel.example".into(),
             staging_dir: scratch("expiry"),
             ttl: Duration::from_millis(1),
-            max_staged: 4,
             max_source_bytes: 1024,
         })
         .await
@@ -1291,7 +1157,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         plane.sweep().await;
 
-        assert_eq!(plane.buckets().await, (0, 0, 0));
+        assert_eq!(plane.buckets().await, (0, 0));
         let err = plane
             .receive(
                 &id_of(&authorized),
@@ -1350,69 +1216,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_transfer_in_flight_still_occupies_its_slot() {
-        // A claimed authorization used to vanish from both maps while its body streamed,
-        // so a caller could authorize, start a slow upload to free the slot, and repeat
-        // — accumulating partial files the ceiling was meant to bound.
-        let plane = FilePlane::new(FileConfig {
-            public_origin: "https://panel.example".into(),
-            staging_dir: scratch("inflight"),
-            ttl: Duration::from_secs(30),
-            max_staged: 1,
-            max_source_bytes: 1024,
-        })
-        .await
-        .expect("plane");
-
-        let authorized = plane.authorize_upload(params(5, None)).await.expect("ok");
-        let (id, credential) = (id_of(&authorized), credential_of(&authorized));
-
-        // A body that does not finish until this fires.
-        let (release, held) = tokio::sync::oneshot::channel::<()>();
-        let streaming = {
-            let plane = plane.clone();
-            tokio::spawn(async move {
-                let chunks = futures_util::stream::once(async move {
-                    let _ = held.await;
-                    Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(b"hello"))
-                });
-                plane.receive(&id, &credential, Box::pin(chunks)).await
-            })
-        };
-
-        // Give the transfer time to claim before asking for another slot.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let err = plane
-            .authorize_upload(params(5, None))
-            .await
-            .expect_err("the in-flight transfer still holds the only slot");
-        assert_eq!(err.code(), "matrix_file_too_many_staged");
-
-        release.send(()).expect("still receiving");
-        streaming
-            .await
-            .expect("joined")
-            .expect("transfer completes");
-    }
-
-    #[test]
-    fn every_way_of_failing_to_present_authority_looks_the_same_on_the_wire() {
-        // Telling these apart would confirm which identifiers are real.
-        let uniform = FileError::UnknownTicket.public_code();
-        assert_eq!(FileError::BadCredential.public_code(), uniform);
-        assert_eq!(FileError::Expired.public_code(), uniform);
-        assert_eq!(
-            FileError::UnknownTicket.http_status(),
-            FileError::BadCredential.http_status()
-        );
-        // Refusals that say nothing about identifiers keep their own code.
-        assert_eq!(
-            FileError::DigestMismatch.public_code(),
-            "matrix_file_digest_mismatch"
-        );
-    }
-
-    #[tokio::test]
     async fn the_upload_url_does_not_reveal_the_reference_a_tool_call_redeems() {
         // The upload identifier is in the descriptor URL and therefore in ordinary proxy
         // access logs. `take` authorizes consumption by the staged reference alone, so
@@ -1462,7 +1265,6 @@ mod tests {
             public_origin: "https://panel.example".into(),
             staging_dir: scratch("stale-take"),
             ttl: Duration::from_millis(30),
-            max_staged: 4,
             max_source_bytes: 1024,
         })
         .await
@@ -1484,25 +1286,17 @@ mod tests {
             plane.take(&authorized.file.uri).await.is_none(),
             "an expired reference must not redeem, sweep or no sweep"
         );
-        assert_eq!(
-            plane.buckets().await,
-            (0, 0, 0),
-            "and it must not keep occupying a slot"
-        );
+        assert_eq!(plane.buckets().await, (0, 0), "and it must not stay listed");
     }
 
     #[tokio::test]
-    async fn a_cancelled_transfer_gives_its_slot_back() {
+    async fn a_cancelled_transfer_leaves_nothing_behind() {
         // An HTTP request future is dropped when its client disconnects, so a transfer
-        // can end without ever returning. Releasing the slot only on the return path
-        // leaked one per cancellation, and the sweeper deliberately leaves in-flight
-        // entries alone — so a handful of dropped connections disabled the plane until
-        // the process restarted.
+        // can end without ever returning.
         let plane = FilePlane::new(FileConfig {
             public_origin: "https://panel.example".into(),
             staging_dir: scratch("cancelled"),
             ttl: Duration::from_secs(30),
-            max_staged: 1,
             max_source_bytes: 1024,
         })
         .await
@@ -1530,58 +1324,11 @@ mod tests {
 
         assert_eq!(
             plane.buckets().await,
-            (0, 0, 0),
-            "an abandoned transfer must not keep its slot"
+            (0, 0),
+            "an abandoned transfer must not stay listed"
         );
-        plane
-            .authorize_upload(params(5, None))
-            .await
-            .expect("the slot is available again");
-    }
-
-    #[tokio::test]
-    async fn a_source_a_tool_call_is_holding_still_occupies_the_ceiling() {
-        // Between `take` and the decode finishing, the bytes are on disk but in no map.
-        // A submission can queue for a decode slot for a long time, so counting only the
-        // maps would bound the bookkeeping rather than the storage the ceiling sizes.
-        let plane = FilePlane::new(FileConfig {
-            public_origin: "https://panel.example".into(),
-            staging_dir: scratch("consuming"),
-            ttl: Duration::from_secs(30),
-            max_staged: 1,
-            max_source_bytes: 1024,
-        })
-        .await
-        .expect("plane");
-
-        let authorized = plane.authorize_upload(params(4, None)).await.expect("ok");
-        plane
-            .receive(
-                &id_of(&authorized),
-                &credential_of(&authorized),
-                body(vec![b"four"]),
-            )
-            .await
-            .expect("transfer completes");
-
-        let held = plane.take(&authorized.file.uri).await.expect("staged");
-        assert_eq!(plane.buckets().await, (0, 0, 1), "held, and still counted");
-
-        let err = plane
-            .authorize_upload(params(4, None))
-            .await
-            .expect_err("the held source still occupies the only slot");
-        assert_eq!(err.code(), "matrix_file_too_many_staged");
-
-        // Releasing it frees the slot and removes the file.
-        let path = held.path().to_path_buf();
-        drop(held);
-        assert_eq!(plane.buckets().await, (0, 0, 0));
-        assert!(!path.exists(), "the staged file is gone with its holder");
-        plane
-            .authorize_upload(params(4, None))
-            .await
-            .expect("the slot is free again");
+        let left = std::fs::read_dir(&plane.config.staging_dir).expect("staging");
+        assert_eq!(left.count(), 0, "nor leave its partial file");
     }
 
     #[tokio::test]
@@ -1598,7 +1345,6 @@ mod tests {
             public_origin: "https://panel.example".into(),
             staging_dir: dir.clone(),
             ttl: Duration::from_secs(30),
-            max_staged: 4,
             max_source_bytes: 1024,
         })
         .await
@@ -1629,7 +1375,6 @@ mod tests {
             public_origin: "https://panel.example".into(),
             staging_dir: dir.clone(),
             ttl: Duration::from_secs(30),
-            max_staged: 4,
             max_source_bytes: 1024,
         })
         .await

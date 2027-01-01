@@ -12,13 +12,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
-/// Largest inline payload accepted in a tool argument.
-///
-/// A 64x64 PNG at native resolution is a few kilobytes and reasonable to inline. Media
-/// needing a downscale is by definition larger than this and belongs on a transfer path
-/// rather than in a JSON argument, so the bound is deliberately low.
-pub const MAX_INLINE_BYTES: usize = 16 * 1024;
-
 #[derive(Debug, Error)]
 pub enum ToolError {
     #[error(transparent)]
@@ -30,8 +23,8 @@ pub enum ToolError {
     #[error("unsupported source: {0}")]
     UnsupportedSource(String),
 
-    #[error("inline payload is {actual} bytes, limit is {limit}")]
-    InlineTooLarge { actual: usize, limit: usize },
+    #[error(transparent)]
+    File(#[from] crate::files::FileError),
 
     #[error("could not decode the inline payload: {0}")]
     InlineMalformed(String),
@@ -49,7 +42,7 @@ impl ToolError {
             Self::Engine(inner) => inner.code(),
             Self::Media(inner) => inner.code(),
             Self::UnsupportedSource(_) => "matrix_unsupported_source",
-            Self::InlineTooLarge { .. } => "matrix_inline_too_large",
+            Self::File(inner) => inner.code(),
             Self::InlineMalformed(_) => "matrix_inline_malformed",
             Self::Text(inner) => inner.code(),
             Self::Layout(inner) => inner.code(),
@@ -233,20 +226,16 @@ impl ResolvedSource {
 /// Everything else is refused rather than dereferenced: the caller chose that
 /// destination, and following it would make this server their user agent. No code path
 /// here opens a network connection or a caller-named path, whether or not the transfer
-/// plane is configured — a reference the plane did not mint is not a reference, and gets
-/// the same refusal as any other scheme. That also means an unrecognised staged-looking
-/// URI is indistinguishable from a nonsense one, so nothing here reveals which
-/// identifiers exist.
+/// plane is configured.
 pub async fn resolve_source(
     value: &FileValue,
     plane: Option<&Arc<crate::files::FilePlane>>,
     subject: Option<crate::files::s3::Subject>,
 ) -> Result<ResolvedSource, ToolError> {
-    if !value.uri.starts_with("data:")
+    if value.uri.starts_with(crate::files::STAGED_PREFIX)
         && let Some(plane) = plane
-        && let Some(staged) = plane.take_for(&value.uri, subject).await
     {
-        return Ok(ResolvedSource::Staged(staged));
+        return Ok(ResolvedSource::Staged(plane.take_for(&value.uri, subject)?));
     }
     resolve_inline(value)
 }
@@ -258,8 +247,11 @@ pub async fn resolve_source(
 pub fn resolve_inline(value: &FileValue) -> Result<ResolvedSource, ToolError> {
     let rest = value.uri.strip_prefix("data:").ok_or_else(|| {
         ToolError::UnsupportedSource(format!(
-            "only data: URIs are resolved here, got {:?}",
-            value.uri.chars().take(24).collect::<String>()
+            "only data: URIs and files uploaded to this server are accepted, got {}",
+            match value.uri.split_once(':') {
+                Some((scheme, _)) => format!("a {scheme}: URI"),
+                None => "text without a URI scheme".into(),
+            }
         ))
     })?;
 
@@ -283,25 +275,9 @@ pub fn resolve_inline(value: &FileValue) -> Result<ResolvedSource, ToolError> {
         declared.to_string()
     };
 
-    // Checked against the encoded length first, so an oversized payload never gets a
-    // decode buffer allocated for it.
-    if payload.len() > MAX_INLINE_BYTES * 4 / 3 + 4 {
-        return Err(ToolError::InlineTooLarge {
-            actual: payload.len() * 3 / 4,
-            limit: MAX_INLINE_BYTES,
-        });
-    }
-
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(payload)
         .map_err(|e| ToolError::InlineMalformed(e.to_string()))?;
-
-    if bytes.len() > MAX_INLINE_BYTES {
-        return Err(ToolError::InlineTooLarge {
-            actual: bytes.len(),
-            limit: MAX_INLINE_BYTES,
-        });
-    }
 
     Ok(ResolvedSource::Inline { bytes, media_type })
 }
@@ -314,10 +290,8 @@ pub struct DeviceReport {
     pub height: u16,
     pub pixels: usize,
     pub reported_fps: u16,
-    /// The fixed rate sequences render and play at, set by the operator. Also the
-    /// ceiling for a layout scroller's `speed_px_s` — the pre-render pacing
-    /// contract for `matrix_show_text_layout`, the way `text_visible_chars` is the
-    /// sizing contract for `matrix_show_text`.
+    /// The fixed rate sequences render and play at, set by the operator. A layout
+    /// scroller with a higher `speed_px_s` skips pixels between frames.
     pub target_fps: u16,
     pub power_ma: u32,
     pub power_ceiling_ma: u32,
@@ -378,6 +352,10 @@ pub async fn submit_asset(
     ffmpeg_bin: &str,
     ffprobe_bin: &str,
 ) -> Result<AssetReport, ToolError> {
+    // The permit comes before the source is decoded from base64, so waiting submissions
+    // do not hold a second copy. It spans only the decode, not the asset store: it exists
+    // to bound subprocess concurrency.
+    let slot = engine.acquire_decode_slot().await;
     // Held across the decode: a staged source owns its file, and dropping it is what
     // removes the bytes. The asset that results says nothing about where they came from.
     let source = resolve_source(value, plane, subject).await?;
@@ -388,22 +366,9 @@ pub async fn submit_asset(
         limits: engine.media_limits,
     };
 
-    // The permit spans only the decode, not the asset store: it exists to bound
-    // subprocess concurrency, and holding it across the store would serialize work
-    // that touches no subprocess. A saturated queue refuses with a busy error rather
-    // than parking the request indefinitely.
-    let sequence = {
-        let _slot = engine.acquire_decode_slot().await?;
-        matrix_media::decode(
-            &source.for_decoder(),
-            None,
-            None,
-            &params,
-            ffmpeg_bin,
-            ffprobe_bin,
-        )
-        .await?
-    };
+    let sequence =
+        matrix_media::decode(&source.for_decoder(), &params, ffmpeg_bin, ffprobe_bin).await?;
+    drop(slot);
 
     let asset = engine
         .store_asset(sequence, source.byte_len(), source.media_type().to_string())
@@ -445,11 +410,9 @@ pub async fn list_assets(engine: &Arc<Engine>) -> Vec<AssetReport> {
 }
 
 /// The frame budget every text ingest path renders under — the same cap the media
-/// path decodes under, derived from the engine's canvas and target rate.
+/// path decodes under, derived from the engine's canvas.
 fn text_frame_budget(engine: &Arc<Engine>) -> u64 {
-    engine
-        .media_limits
-        .frame_cap_for_frame_size(engine.target_rate.fps(), engine.canvas.byte_len())
+    engine.media_limits.frame_cap(engine.canvas.byte_len())
 }
 
 /// Mint, optionally play, then store a rendered text sequence.
@@ -490,17 +453,16 @@ async fn hold_text_asset(
 /// to probe or decode and no subprocess is involved. Rendering still materializes a
 /// full frame sequence just as a decode does, so it runs under the same aggregate
 /// ingest slot — held until the sequence is committed, not just across the render.
-/// The slot is the only aggregate bound on how many maximal sequences exist at
-/// once, and the handoff parks on the device poll for up to the WLED timeout while
-/// holding one; releasing at the render would let sequences pile up behind a slow
-/// panel with nothing left to refuse them.
+/// The slot is the only aggregate bound on how many maximal sequences exist at once,
+/// and the handoff waits on the device poll for up to the WLED timeout while holding
+/// one; releasing at the render would let sequences pile up behind a slow panel.
 pub async fn show_text(
     engine: &Arc<Engine>,
     text: &str,
     play_now: bool,
 ) -> Result<(AssetReport, Option<String>), ToolError> {
     let style = matrix_text::TextStyle::default();
-    let _slot = engine.acquire_decode_slot().await?;
+    let _slot = engine.acquire_decode_slot().await;
     let sequence = matrix_text::render(
         text,
         engine.canvas,
@@ -530,9 +492,9 @@ pub struct RectParam {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RegionStyleParam {
-    /// Integer glyph magnification, 1 to 4. Defaults to 2.
+    /// Integer glyph magnification of the 8-pixel font, at least 1. Defaults to 2.
     #[serde(default = "default_region_scale")]
-    #[schemars(range(min = 1, max = 4))]
+    #[schemars(range(min = 1))]
     pub scale: u8,
     /// Text color as `#rrggbb`. Defaults to white.
     #[serde(default = "default_region_foreground")]
@@ -615,9 +577,9 @@ pub enum BehaviorParam {
         #[serde(default)]
         direction: DirectionParam,
         /// Pixels per second along the dominant axis of travel, sampled into the
-        /// panel's fixed frame rate. At least 1 and at most the panel's target
-        /// frame rate — one pixel per frame — so motion never skips glyph strokes.
-        /// `matrix_describe_device` reports the target rate as `target_fps`.
+        /// panel's fixed frame rate. At least 1. Above the target frame rate,
+        /// which `matrix_describe_device` reports as `target_fps`, motion skips
+        /// pixels and glyph strokes may shimmer.
         #[schemars(range(min = 1))]
         speed_px_s: u16,
         /// `false` (the default) crosses once and parks off-screen for the rest of
@@ -722,7 +684,7 @@ impl<'de> Deserialize<'de> for BehaviorParam {
 #[serde(deny_unknown_fields)]
 pub struct RegionParam {
     pub rect: RectParam,
-    /// Up to 100 characters; anything the font cannot draw becomes a visible `?`.
+    /// Anything the font cannot draw becomes a visible `?`.
     pub text: String,
     #[serde(default)]
     pub style: RegionStyleParam,
@@ -739,12 +701,10 @@ fn layout_specs(
         .iter()
         .enumerate()
         .map(|(index, region)| {
-            // The refusal names the offending region and echoes a bounded prefix
-            // of the submitted value, never the whole string.
             let color = |value: &str| {
                 layout::parse_color(value).ok_or_else(|| layout::LayoutError::BadColor {
                     region: index,
-                    color: value.chars().take(24).collect(),
+                    color: value.into(),
                 })
             };
             let style = matrix_text::TextStyle {
@@ -814,26 +774,11 @@ pub async fn show_text_layout(
     regions: &[RegionParam],
     play_now: bool,
 ) -> Result<(AssetReport, Option<String>), ToolError> {
-    // The cheap bounds run before any per-region work and before the ingest slot:
-    // a refused shape never gets a conversion pass allocated for it and never
-    // occupies a permit or a waiter. render_layout re-checks both behind the
-    // typed boundary.
-    if regions.is_empty() {
-        return Err(matrix_text::layout::LayoutError::NoRegions.into());
-    }
-    if regions.len() > matrix_text::layout::MAX_REGIONS {
-        return Err(matrix_text::layout::LayoutError::TooManyRegions {
-            actual: regions.len(),
-            limit: matrix_text::layout::MAX_REGIONS,
-        }
-        .into());
-    }
-
     let specs = layout_specs(regions)?;
     let source_bytes: u64 = specs.iter().map(|spec| spec.text.len() as u64).sum();
     // Held until the sequence is committed, for the reason `show_text` documents:
     // the slot is the aggregate bound on concurrently-materialized sequences.
-    let _slot = engine.acquire_decode_slot().await?;
+    let _slot = engine.acquire_decode_slot().await;
     let sequence = matrix_text::layout::render_layout(
         &specs,
         engine.canvas,
@@ -1057,21 +1002,6 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_inline_payload_is_refused_before_decoding() {
-        let payload = "A".repeat(MAX_INLINE_BYTES * 2);
-        let value = inline(&payload, "application/octet-stream;base64");
-        let err = resolve_inline(&value).expect_err("over the inline cap");
-        assert_eq!(err.code(), "matrix_inline_too_large");
-    }
-
-    #[test]
-    fn a_payload_at_the_inline_cap_is_accepted() {
-        let value = inline(&b64(&vec![0u8; MAX_INLINE_BYTES]), "image/png;base64");
-        let resolved = resolve_inline(&value).expect("at the cap");
-        assert_eq!(resolved.inline_bytes().len(), MAX_INLINE_BYTES);
-    }
-
-    #[test]
     fn a_non_base64_data_uri_is_refused() {
         let value = inline("plain", "text/plain");
         assert_eq!(
@@ -1279,33 +1209,19 @@ mod tests {
 
     #[test]
     fn the_published_schema_bounds_track_the_engine_limits() {
-        // The wire schema restates engine limits as machine-readable bounds; pinning
-        // them to the constants means a raised cap cannot leave the published schema
-        // advertising the old number to every client.
         let layout_params =
             serde_json::to_value(schemars::schema_for!(crate::mcp::ShowTextLayoutParams))
                 .expect("schema serializes");
-        assert_eq!(
-            layout_params["properties"]["regions"]["maxItems"],
-            serde_json::json!(matrix_text::layout::MAX_REGIONS),
-            "the regions bound tracks MAX_REGIONS"
-        );
         assert_eq!(
             layout_params["properties"]["regions"]["minItems"],
             serde_json::json!(1)
         );
 
-        // The scale range mirrors the rasterizer's validated 1..=4; matrix-text's
-        // own tests pin the refusal at both ends of the same range.
         let style = serde_json::to_value(schemars::schema_for!(RegionStyleParam))
             .expect("schema serializes");
         assert_eq!(
             style["properties"]["scale"]["minimum"],
             serde_json::json!(1)
-        );
-        assert_eq!(
-            style["properties"]["scale"]["maximum"],
-            serde_json::json!(4)
         );
 
         // The published phase window must match what deserialization accepts —

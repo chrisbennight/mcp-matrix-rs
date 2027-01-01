@@ -95,8 +95,7 @@ import base64, json, struct, urllib.request, zlib
 
 width = height = 256
 # Banded rather than a per-pixel gradient: the source only has to be larger than the
-# canvas to force the scale, and it has to stay under the 16 KiB inline cap once
-# base64-encoded, which a noisy image would not.
+# canvas to force the scale.
 raw = b"".join(
     b"\x00" + bytes(((y * 3) % 256, (y * 7) % 256, 140)) * width for y in range(height)
 )
@@ -114,7 +113,6 @@ png = (
     + chunk(b"IEND", b"")
 )
 source = "data:image/png;base64," + base64.b64encode(png).decode()
-assert len(source) < 16 * 1024, f"inline source must fit the inline cap, got {len(source)}"
 
 body = {
     "jsonrpc": "2.0",

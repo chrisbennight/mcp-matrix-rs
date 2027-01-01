@@ -19,13 +19,6 @@ use thiserror::Error;
 
 pub mod layout;
 
-/// Longest accepted string.
-///
-/// Bounds the frame count the scroll produces: at the default scale a character is 16
-/// pixels wide, so this cap keeps a full marquee within the same order as the media
-/// path's frame ceiling rather than minting an hour of frames from one tool call.
-pub const MAX_TEXT_CHARS: usize = 100;
-
 /// Glyph cell edge in the source font.
 pub(crate) const GLYPH_PX: usize = 8;
 
@@ -34,13 +27,10 @@ pub enum TextError {
     #[error("text is empty")]
     Empty,
 
-    #[error("text is {actual} characters, limit is {limit}")]
-    TooLong { actual: usize, limit: usize },
-
     #[error("text would render {frames} frames, budget is {budget}")]
     OverBudget { frames: u64, budget: u64 },
 
-    #[error("scale {0} is outside 1..=4")]
+    #[error("scale {0} is not at least 1")]
     BadScale(u8),
 
     #[error("frame construction failed: {0}")]
@@ -51,7 +41,6 @@ impl TextError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Empty => "matrix_text_empty",
-            Self::TooLong { .. } => "matrix_text_too_long",
             Self::OverBudget { .. } => "matrix_text_over_budget",
             Self::BadScale(_) => "matrix_text_bad_scale",
             Self::Frame(inner) => inner.code(),
@@ -81,7 +70,7 @@ pub fn max_chars_within_budget(canvas: Canvas, scale: u8, frame_budget: u64) -> 
         .saturating_sub(width)
         .checked_div(cell)
         .unwrap_or(0) as usize;
-    scrollable.max(visible).min(MAX_TEXT_CHARS)
+    scrollable.max(visible)
 }
 
 /// How the text is drawn.
@@ -119,7 +108,7 @@ pub fn render(
 
     let scale = style.scale as i32;
     let cell = GLYPH_PX as i32 * scale;
-    let text_width = glyphs.len() as i32 * cell;
+    let text_pixels = glyphs.len() as u64 * cell as u64;
     let width = i32::from(canvas.width());
     // Vertical centering leans up when the leftover is odd; the panel's rows are few
     // enough that a consistent choice matters more than which one.
@@ -127,10 +116,10 @@ pub fn render(
 
     // The same budget discipline the media path applies before decoding: a message
     // whose marquee outruns the frame budget is refused before any frame exists.
-    let projected = if text_width <= width {
+    let projected = if text_pixels <= width as u64 {
         1u64
     } else {
-        (width + text_width) as u64
+        width as u64 + text_pixels
     };
     if projected > frame_budget {
         return Err(TextError::OverBudget {
@@ -139,6 +128,7 @@ pub fn render(
         });
     }
 
+    let text_width = text_pixels as i32;
     let frames: Vec<Frame> = if text_width <= width {
         // A still: centered, one frame. The sequence's rate is irrelevant to a single
         // frame but keeps the type honest about how it would advance.
@@ -286,22 +276,12 @@ pub(crate) fn glyph_for(ch: char) -> [u8; GLYPH_PX] {
 
 /// Validate text and scale, resolving the glyph run.
 ///
-/// The single gate both rasterizers pass through, so the accepted character count
-/// and scale range cannot drift between the plain-text and layout paths. Checks run
-/// before the glyph vector is allocated, so refused text costs a scan of the string
-/// it arrived in and nothing more.
+/// The single gate both rasterizers pass through.
 pub(crate) fn validated_glyphs(text: &str, scale: u8) -> Result<Vec<[u8; GLYPH_PX]>, TextError> {
     if text.is_empty() {
         return Err(TextError::Empty);
     }
-    let count = text.chars().count();
-    if count > MAX_TEXT_CHARS {
-        return Err(TextError::TooLong {
-            actual: count,
-            limit: MAX_TEXT_CHARS,
-        });
-    }
-    if !(1..=4).contains(&scale) {
+    if scale == 0 {
         return Err(TextError::BadScale(scale));
     }
     Ok(text.chars().map(glyph_for).collect())
@@ -405,24 +385,11 @@ mod tests {
     }
 
     #[test]
-    fn over_long_text_is_refused_rather_than_minting_an_hour_of_frames() {
-        let text = "x".repeat(MAX_TEXT_CHARS + 1);
-        let err =
-            render(&text, canvas(), rate(), TextStyle::default(), 1_500).expect_err("too long");
-        assert_eq!(err.code(), "matrix_text_too_long");
-    }
-
-    #[test]
-    fn the_frame_budget_binds_before_the_character_cap() {
+    fn the_frame_budget_is_the_only_bound_on_length() {
         // The longest string the budget admits renders; one more character is refused
         // with the budget code, exactly as an over-budget media source would be.
         let style = TextStyle::default();
         let longest = max_chars_within_budget(canvas(), style.scale, 1_500);
-        assert!(
-            longest < MAX_TEXT_CHARS,
-            "the budget is the binding cap here"
-        );
-
         let fits = "x".repeat(longest);
         let sequence = render(&fits, canvas(), rate(), style, 1_500).expect("renders");
         assert!(sequence.len() as u64 <= 1_500);
@@ -443,15 +410,19 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_or_oversized_scale_is_refused() {
-        for scale in [0u8, 5] {
+    fn any_scale_but_zero_is_accepted() {
+        let at = |scale| {
             let style = TextStyle {
                 scale,
                 ..TextStyle::default()
             };
-            let err = render("x", canvas(), rate(), style, 1_500).expect_err("bad scale");
-            assert_eq!(err.code(), "matrix_text_bad_scale");
-        }
+            render("x", canvas(), rate(), style, 1_500)
+        };
+        assert_eq!(
+            at(0).expect_err("bad scale").code(),
+            "matrix_text_bad_scale"
+        );
+        assert_eq!(at(8).expect("one glyph fills the panel").len(), 1);
     }
 
     #[test]

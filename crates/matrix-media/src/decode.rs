@@ -68,7 +68,7 @@ impl Source {
     /// here is what makes that ceiling a fact about the bytes the decoder receives rather
     /// than about a stat taken earlier: a path is measured once but opened once per child,
     /// so a source that grew in between would otherwise reach the decoder unbounded and
-    /// with dimensions and duration that were never probed.
+    /// with a duration that was never probed.
     ///
     /// Read and write failures are deliberately not the same thing. A child that exits
     /// early — refusing the source, or having taken the frames its argv bounded it to —
@@ -238,27 +238,21 @@ pub const DEFAULT_FFMPEG_BIN: &str = "ffmpeg";
 
 /// Decode a source into a normalized frame sequence.
 ///
-/// Refusals happen in cost order. `max_source_bytes` and the projected frame count are
-/// checked before a process is spawned, so a source that cannot possibly be accepted
-/// never costs a fork. `decode_timeout` is enforced by killing the child, because a
-/// decoder wedged on malformed input will not honour a polite request.
+/// Refusals happen in cost order. `max_source_bytes` is checked before a process is
+/// spawned, and the probed duration before the decoder is. `decode_timeout` is enforced
+/// by killing the child, because a decoder wedged on malformed input will not honour a
+/// polite request.
 ///
-/// `declared_duration` is what the caller believes the source runs for. It is a hint
-/// used only to refuse early — ffmpeg's `-frames:v` bound and the post-decode frame
-/// count are what actually constrain the output, so a source that lies about its
-/// duration is still cut off.
+/// A source that reports no duration, or a wrong one, is still cut off: ffmpeg's
+/// `-frames:v` bound and the post-decode frame count are what constrain the output.
 pub async fn decode(
     source: &Source,
-    declared_duration: Option<Duration>,
-    declared_dimensions: Option<(u32, u32)>,
     params: &NormalizeParams,
     ffmpeg_bin: &str,
     ffprobe_bin: &str,
 ) -> Result<FrameSequence, MediaError> {
     decode_with_argv(
         source,
-        declared_duration,
-        declared_dimensions,
         params,
         (
             ffmpeg_bin,
@@ -277,19 +271,10 @@ pub async fn decode(
 /// check that was never called passed for one that was.
 pub(crate) async fn decode_with_argv(
     source: &Source,
-    declared_duration: Option<Duration>,
-    declared_dimensions: Option<(u32, u32)>,
     params: &NormalizeParams,
     decoder: (&str, &[String]),
     prober: (&str, &[String]),
 ) -> Result<FrameSequence, MediaError> {
-    if let Some((width, height)) = declared_dimensions {
-        params
-            .limits
-            .check_dimensions(width, height)
-            .map_err(MediaError::Limit)?;
-    }
-
     // Measured once and reused: the value the ceiling clears has to be the same value
     // both children are fed against. Measuring again would put a second, unchecked
     // reading between the refusal and the feed, which is the gap this bound closes.
@@ -298,15 +283,8 @@ pub(crate) async fn decode_with_argv(
         .limits
         .check_source_bytes(source_bytes)
         .map_err(MediaError::Limit)?;
-    if let Some(duration) = declared_duration {
-        params
-            .limits
-            .projected_frames(duration, params.rate.fps(), params.canvas.byte_len())
-            .map_err(MediaError::Limit)?;
-    }
-
     let deadline = tokio::time::Instant::now() + params.limits.decode_timeout;
-    let probed = probe_with_argv(
+    let duration = probe_with_argv(
         source,
         source_bytes,
         &params.limits,
@@ -316,7 +294,7 @@ pub(crate) async fn decode_with_argv(
     )
     .await?;
 
-    if let Some(duration) = probed.duration.or(declared_duration) {
+    if let Some(duration) = duration {
         params
             .limits
             .projected_frames(duration, params.rate.fps(), params.canvas.byte_len())
@@ -326,52 +304,10 @@ pub(crate) async fn decode_with_argv(
     run_decoder_until(source, source_bytes, params, decoder.0, decoder.1, deadline).await
 }
 
-/// Read a source's real dimensions and check them against the limit.
+/// Read a source's duration, when it reports one.
 ///
-/// A caller's declared dimensions bound only what the caller claims. The media itself
-/// can encode a far larger frame, and FFmpeg allocates for that before the scale filter
-/// reduces anything, so the limit means nothing until it is applied to what is actually
-/// in the source.
-///
-/// A failed probe or unreadable dimension is refused before decode because the source
-/// dimension cap cannot otherwise be enforced.
-pub async fn probe_and_check_dimensions(
-    source: &Source,
-    limits: &Limits,
-    ffprobe_bin: &str,
-    deadline: tokio::time::Instant,
-) -> Result<Probed, MediaError> {
-    let source_bytes = source.byte_len().await?;
-    probe_with_argv(
-        source,
-        source_bytes,
-        limits,
-        ffprobe_bin,
-        &ffmpeg::probe_argv(),
-        deadline,
-    )
-    .await
-}
-
-/// What the probe read out of the source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Probed {
-    pub width: u32,
-    pub height: u32,
-    /// Absent for a still image and for containers that do not report one. The frame
-    /// cap bounds those.
-    pub duration: Option<Duration>,
-}
-
-/// [`probe_and_check_dimensions`] with the command line supplied rather than derived.
-///
-/// Crate-private for the same reason as [`run_decoder`]: it is a mechanism, not an
-/// entry point.
-///
-/// Separated for the same reason as [`run_decoder_until`]: the spawn, parse, and
-/// enforcement path is exercised against a stand-in binary, while the public entry
-/// point supplies [`ffmpeg::probe_argv`]. A test that
-/// reimplemented the parse and the check would stay green if this were disconnected.
+/// Takes its command line rather than deriving it, like [`run_decoder_until`], so the
+/// spawn, parse, and enforcement path is exercised against a stand-in binary.
 pub(crate) async fn probe_with_argv(
     source: &Source,
     source_bytes: u64,
@@ -379,13 +315,13 @@ pub(crate) async fn probe_with_argv(
     bin: &str,
     argv: &[String],
     deadline: tokio::time::Instant,
-) -> Result<Probed, MediaError> {
+) -> Result<Option<Duration>, MediaError> {
     let mut command = Command::new(bin);
     command
         .args(argv)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     strip_environment(&mut command);
     limit_address_space(&mut command, limits.decoder_address_space_bytes);
@@ -394,97 +330,39 @@ pub(crate) async fn probe_with_argv(
         .map_err(|e| MediaError::Decoder(format!("could not spawn {bin}: {e}")))?;
 
     let stdin = child.stdin.take().expect("stdin was piped");
-    let mut stdout = child.stdout.take().expect("stdout was piped");
     let feeder = source.spawn_feeder(stdin, source_bytes);
 
-    // The probe answers two questions — frame size and duration — in a few dozen
-    // bytes, but its stdout is still shaped by the source: `-show_entries` prints per
-    // stream, and a crafted container can declare thousands of streams. Collect a
-    // bounded prefix and refuse anything past it rather than accumulating whatever the
-    // child produces, the same discipline the decoder's stdout gets.
-    const PROBE_OUTPUT_CEILING: usize = 16 * 1024;
-    let collected = tokio::time::timeout_at(deadline, async {
-        let mut raw: Vec<u8> = Vec::with_capacity(1024);
-        let mut chunk = [0u8; 4096];
-        loop {
-            let n = stdout
-                .read(&mut chunk)
-                .await
-                .map_err(|e| MediaError::Decoder(format!("reading probe output: {e}")))?;
-            if n == 0 {
-                break;
-            }
-            raw.extend_from_slice(&chunk[..n]);
-            if raw.len() > PROBE_OUTPUT_CEILING {
-                return Err(MediaError::Decoder(
-                    "probe produced more output than its questions can answer".into(),
-                ));
-            }
-        }
-        Ok(raw)
-    })
-    .await;
-
-    let stdout_bytes = match collected {
+    // Dropping the wait on timeout kills the child.
+    let output = match tokio::time::timeout_at(deadline, child.wait_with_output()).await {
         Err(_) => {
             feeder.abort();
-            let _ = child.kill().await;
-            return Err(MediaError::Limit(LimitError::DecodeTimeout(
-                limits.decode_timeout,
-            )));
-        }
-        Ok(Err(refused)) => {
-            feeder.abort();
-            let _ = child.kill().await;
-            return Err(refused);
-        }
-        Ok(Ok(raw)) => raw,
-    };
-
-    // A probe that answered from a prefix answered about a source the decoder will not
-    // see, so the dimensions and duration it reports would bound the wrong thing.
-    feeder_outcome(feeder, deadline).await?;
-
-    let status = match tokio::time::timeout_at(deadline, child.wait()).await {
-        Err(_) => {
-            let _ = child.kill().await;
             return Err(MediaError::Limit(LimitError::DecodeTimeout(
                 limits.decode_timeout,
             )));
         }
         Ok(Err(e)) => return Err(MediaError::Decoder(format!("probe failed: {e}"))),
-        Ok(Ok(status)) => status,
+        Ok(Ok(output)) => output,
     };
 
-    // Fail closed. A probe that rejected the source, or whose output cannot be read as
-    // a frame size, leaves the real dimensions unknown — and an unknown dimension is
-    // exactly the case the cap exists for. Passing here would delete the limit whenever
-    // the source is odd enough to confuse the probe.
-    if !status.success() {
+    // A probe that answered from a prefix answered about a source the decoder will not
+    // see, so the duration it reports would bound the wrong thing.
+    feeder_outcome(feeder, deadline).await?;
+
+    if !output.status.success() {
         return Err(MediaError::Decoder(format!(
-            "probe rejected the source: exit {status}"
+            "probe rejected the source: {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-
-    let raw = String::from_utf8_lossy(&stdout_bytes);
-    let (width, height) = ffmpeg::parse_probe_dimensions(&raw).ok_or_else(|| {
-        MediaError::Decoder("probe did not report a frame size for the source".into())
-    })?;
-
-    limits
-        .check_dimensions(width, height)
-        .map_err(MediaError::Limit)?;
-
-    Ok(Probed {
-        width,
-        height,
-        duration: ffmpeg::parse_probe_duration(&raw),
-    })
+    Ok(ffmpeg::parse_probe_duration(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
 }
 
 /// Spawn a decoder, feed it, and reap it against a deadline the caller already started.
 ///
-/// Crate-private and deliberately unbounded: it applies no size, duration, or dimension
+/// Crate-private and deliberately unbounded: it applies no size or duration
 /// check, having been given a source [`decode`] already cleared. Exposing it would offer
 /// a public route into the decoder that skips the limit set this crate advertises as its
 /// untrusted-media boundary. It takes its command line rather than deriving it so the
@@ -534,9 +412,7 @@ pub(crate) async fn run_decoder_until(
     // that ignores its argv bounds exhausts memory here before any check runs. One
     // frame of headroom past the cap keeps overflow detectable.
     let frame_bytes = params.canvas.byte_len();
-    let cap = params
-        .limits
-        .frame_cap_for_frame_size(params.rate.fps(), frame_bytes);
+    let cap = params.limits.frame_cap(frame_bytes);
     if cap == 0 {
         let _ = child.kill().await;
         return Err(MediaError::Limit(LimitError::FrameExceedsMemoryCeiling {
@@ -546,24 +422,11 @@ pub(crate) async fn run_decoder_until(
     }
     let ceiling = cap.saturating_add(1).saturating_mul(frame_bytes as u64);
 
-    // stderr is drained concurrently and separately bounded, so a chatty decoder cannot
-    // wedge on a full pipe while the parent is reading stdout.
+    // stderr is drained concurrently, so a chatty decoder cannot wedge on a full pipe
+    // while the parent is reading stdout.
     let stderr_task = tokio::spawn(async move {
         let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match stderr.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    // Keep a bounded prefix but keep draining: stopping the read leaves
-                    // a chatty decoder blocked on a full stderr pipe until the deadline.
-                    if buf.len() < 8192 {
-                        let room = 8192 - buf.len();
-                        buf.extend_from_slice(&chunk[..n.min(room)]);
-                    }
-                }
-            }
-        }
+        let _ = stderr.read_to_end(&mut buf).await;
         buf
     });
 
@@ -626,9 +489,9 @@ pub(crate) async fn run_decoder_until(
     if !status.success() {
         let detail = stderr_task.await.unwrap_or_default();
         let detail = String::from_utf8_lossy(&detail);
-        let detail: String = detail.chars().take(400).collect();
         return Err(MediaError::Decoder(format!(
-            "decoder exited {status}: {detail}"
+            "decoder exited {status}: {}",
+            detail.trim()
         )));
     }
     stderr_task.abort();
@@ -646,30 +509,6 @@ pub(crate) async fn run_decoder_until(
     crate::sequence_from_owned(raw, params)
 }
 
-/// Refusals that do not need a process, exposed so a caller can reject a submission
-/// before accepting its bytes.
-///
-/// `frame_bytes` is the target canvas's frame size, which is what makes the projection
-/// byte-aware: the same declared duration is fine on a small canvas and past the memory
-/// ceiling on a large one.
-pub fn preflight(
-    source_len: u64,
-    declared_duration: Option<Duration>,
-    declared_dimensions: Option<(u32, u32)>,
-    fps: u16,
-    frame_bytes: usize,
-    limits: &Limits,
-) -> Result<(), LimitError> {
-    limits.check_source_bytes(source_len)?;
-    if let Some((width, height)) = declared_dimensions {
-        limits.check_dimensions(width, height)?;
-    }
-    if let Some(duration) = declared_duration {
-        limits.projected_frames(duration, fps, frame_bytes)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,7 +521,7 @@ mod tests {
     const PROBE_PAYLOAD: &[u8] = b"source";
 
     /// Drive the real probe path against a stand-in command.
-    async fn probe(bin: &str, args: &[&str]) -> Result<Probed, MediaError> {
+    async fn probe(bin: &str, args: &[&str]) -> Result<Option<Duration>, MediaError> {
         let argv: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
         probe_with_argv(
             &Source::bytes(PROBE_PAYLOAD),
@@ -696,62 +535,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_probe_refuses_a_frame_over_the_dimension_cap() {
-        // `printf` writes a size past max_source_dimension and ignores stdin.
-        let err = probe("printf", &["99999x99999"])
-            .await
-            .expect_err("over the cap");
-        assert_eq!(err.code(), "media_dimensions_too_large");
-    }
-
-    #[tokio::test]
-    async fn the_probe_accepts_a_frame_inside_the_cap() {
-        let probed = probe("printf", &["1920x1080"])
-            .await
-            .expect("inside the cap");
-        assert_eq!((probed.width, probed.height), (1920, 1080));
-        assert_eq!(probed.duration, None, "no second line means no duration");
-    }
-
-    #[tokio::test]
-    async fn a_probe_flooding_its_stdout_is_refused_rather_than_buffered() {
-        // The probe is asked two questions whose answers fit in a line each. A source
-        // engineered to make it print far more — thousands of declared streams — must
-        // not grow a buffer in the parent. `head` ignores stdin and emits 64 KiB.
-        let err = probe("head", &["-c", "65536", "/dev/zero"])
-            .await
-            .expect_err("a flooding probe must be refused");
-        assert_eq!(err.code(), "media_decoder_failed");
-    }
-
-    #[tokio::test]
     async fn the_probe_reads_a_duration_when_the_source_reports_one() {
-        let probed = probe("printf", &["1920x1080\\n8.0\\n"])
-            .await
-            .expect("inside the cap");
-        assert_eq!(probed.duration, Some(Duration::from_secs(8)));
+        let duration = probe("printf", &["8.0\\n"]).await.expect("probed");
+        assert_eq!(duration, Some(Duration::from_secs(8)));
+        assert_eq!(probe("printf", &["N/A\\n"]).await.expect("a still"), None);
     }
 
     #[tokio::test]
     async fn decode_refuses_an_over_long_source_the_caller_never_declared() {
-        // The probe stand-in reports a duration far past max_duration, and the decoder
+        // The probe stand-in reports an hour, far past the memory budget, and the decoder
         // stand-in would succeed if it were reached. The duration must therefore be
         // refused before decode starts.
         let params = params();
-        let over = params.limits.max_duration.as_secs() + 600;
-        let probe_out = format!("64x64\\n{over}\\n");
 
         let err = decode_with_argv(
             &Source::bytes(b"x"),
-            None,
-            None,
             &params,
             ("cat", &[]),
-            ("printf", &[probe_out]),
+            ("printf", &["3600\\n".into()]),
         )
         .await
         .expect_err("the probed duration must refuse this before any decode");
-        assert_eq!(err.code(), "media_duration_too_long");
+        assert_eq!(err.code(), "media_too_many_frames");
     }
 
     #[tokio::test]
@@ -765,11 +570,9 @@ mod tests {
         let payload = vec![9u8; params.canvas.byte_len()];
         let sequence = decode_with_argv(
             &Source::bytes(&payload),
-            None,
-            None,
             &params,
             ("cat", &[]),
-            ("printf", &["2x2\\n1.0\\n".to_string()]),
+            ("printf", &["1.0\\n".to_string()]),
         )
         .await
         .expect("inside every cap");
@@ -778,22 +581,18 @@ mod tests {
 
     #[tokio::test]
     async fn the_probe_refuses_when_it_exits_nonzero() {
-        let err = probe("false", &[]).await.expect_err("rejected source");
+        let err = probe("sh", &["-c", "echo moov atom not found >&2; exit 1"])
+            .await
+            .expect_err("rejected source");
         assert_eq!(err.code(), "media_decoder_failed");
-    }
-
-    #[tokio::test]
-    async fn the_probe_refuses_when_it_reports_no_size() {
-        // Unknown dimensions are the case the cap exists for, so this must not pass.
-        let err = probe("true", &[]).await.expect_err("no size reported");
-        assert_eq!(err.code(), "media_decoder_failed");
+        assert!(err.to_string().ends_with("moov atom not found"), "{err}");
     }
 
     #[tokio::test]
     async fn the_probe_refuses_when_its_binary_is_missing() {
         let err = probe("definitely-not-a-real-probe", &[])
             .await
-            .expect_err("missing probe must not delete the limit");
+            .expect_err("missing probe");
         assert_eq!(err.code(), "media_decoder_failed");
     }
 
@@ -803,8 +602,6 @@ mod tests {
         // stop the ingest rather than let the decoder see the source.
         let err = decode(
             &Source::bytes(b"x"),
-            None,
-            None,
             &params(),
             "definitely-not-a-real-decoder",
             "definitely-not-a-real-probe",
@@ -822,55 +619,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn preflight_refuses_an_oversized_source_without_a_process() {
-        let limits = Limits::default();
-        let err = preflight(limits.max_source_bytes + 1, None, None, 25, 12_288, &limits)
-            .expect_err("over the byte cap");
-        assert_eq!(err.code(), "media_source_too_large");
-    }
-
-    #[test]
-    fn preflight_refuses_oversized_dimensions() {
-        let limits = Limits::default();
-        let err = preflight(1024, None, Some((9000, 64)), 25, 12_288, &limits)
-            .expect_err("over the dimension cap");
-        assert_eq!(err.code(), "media_dimensions_too_large");
-    }
-
-    #[test]
-    fn preflight_refuses_a_source_whose_frames_would_blow_the_budget() {
-        let limits = Limits {
-            max_duration: Duration::from_secs(600),
-            ..Limits::default()
-        };
-        let err = preflight(
-            1024,
-            Some(Duration::from_secs(300)),
-            None,
-            25,
-            12_288,
-            &limits,
-        )
-        .expect_err("7500 frames over an 1800 cap");
-        assert_eq!(err.code(), "media_too_many_frames");
-    }
-
-    #[test]
-    fn preflight_accepts_a_source_inside_every_bound() {
-        assert!(
-            preflight(
-                1024 * 1024,
-                Some(Duration::from_secs(10)),
-                Some((1920, 1080)),
-                25,
-                12_288,
-                &Limits::default()
-            )
-            .is_ok()
-        );
-    }
-
     #[tokio::test]
     async fn decode_refuses_an_oversized_source_before_spawning_anything() {
         let params = NormalizeParams {
@@ -883,8 +631,6 @@ mod tests {
         // Both binaries are absent: reaching either would surface a decoder error.
         let err = decode(
             &Source::bytes([0u8; 64]),
-            None,
-            None,
             &params,
             "definitely-not-a-real-binary",
             "definitely-not-a-real-probe",
@@ -892,23 +638,6 @@ mod tests {
         .await
         .expect_err("refused before spawn");
         assert_eq!(err.code(), "media_source_too_large");
-    }
-
-    #[tokio::test]
-    async fn decode_refuses_an_over_long_source_before_spawning_anything() {
-        // Both binaries are absent, so a decoder error here would mean the duration
-        // bound ran too late.
-        let err = decode(
-            &Source::bytes(b"x"),
-            Some(Duration::from_secs(3600)),
-            None,
-            &params(),
-            "definitely-not-a-real-binary",
-            "definitely-not-a-real-probe",
-        )
-        .await
-        .expect_err("refused before spawn");
-        assert_eq!(err.code(), "media_duration_too_long");
     }
 
     #[tokio::test]
@@ -923,8 +652,6 @@ mod tests {
         // Both binaries are absent: reaching either would surface a decoder error.
         let err = decode(
             &Source::bytes([0u8; 64]),
-            None,
-            None,
             &params,
             "definitely-not-a-real-binary",
             "definitely-not-a-real-probe",
@@ -1254,8 +981,6 @@ mod tests {
 
         let err = decode(
             &Source::file(staged.path()),
-            None,
-            None,
             &params,
             "definitely-not-a-real-binary",
             "definitely-not-a-real-probe",

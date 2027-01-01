@@ -79,8 +79,8 @@ pub struct StopParams {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShowTextParams {
-    /// The text to display. Input is capped at 100 characters; scrolling text must
-    /// also fit the configured canvas and frame budget. ASCII renders exactly;
+    /// The text to display. Scrolling text must fit the frame budget, which the
+    /// decode memory sets. ASCII renders exactly;
     /// anything the font cannot draw becomes a visible `?`.
     pub text: String,
     /// Start playing immediately. Defaults to true; false holds the asset for a
@@ -96,10 +96,10 @@ fn default_true() -> bool {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShowTextLayoutParams {
-    /// The text regions to compose, at most 16. Rectangles must lie on the canvas
+    /// The text regions to compose. Rectangles must lie on the canvas
     /// and must not overlap; fixed text must fit its rectangle, and scrolling text
     /// must fit it across the axis it does not travel.
-    #[schemars(length(min = 1, max = 16))]
+    #[schemars(length(min = 1))]
     pub regions: Vec<RegionParam>,
     /// Start playing immediately. Defaults to true; false holds the asset for a
     /// later `matrix_play`.
@@ -200,10 +200,7 @@ impl MatrixHandler {
 
     #[tool(
         description = "Normalize media into frames the panel can display and hold it, \
-                       returning an asset handle. Accepts a base64 data: URI up to 16 KiB \
-                       — content at or near the panel's resolution. Larger media needs a \
-                       reference obtained through this server's file transfer, which is \
-                       available only where the operator has configured it. Returns the \
+                       returning an asset handle. Accepts a base64 data: URI. Returns the \
                        frame count and duration so a caller knows what it got without \
                        playing it.",
         annotations(
@@ -402,10 +399,8 @@ const TOOL_LIST_TTL_MS: u64 = 300_000;
 ///
 /// The annotation goes on the `source` subschema, which is the object shape this server
 /// has always accepted. `transferModes` names both paths deliberately: inline stays a
-/// first-class way to submit a small still, and the ceiling advertised here is the
-/// decoder's source ceiling rather than the inline cap, because the inline cap is a
-/// separate and much lower bound this server enforces itself.
-fn annotate_file_input(tool: &mut rmcp::model::Tool) {
+/// first-class way to submit a small still. Both share the source size limit.
+fn annotate_file_input(tool: &mut rmcp::model::Tool, max_size: u64) {
     let mut schema = (*tool.input_schema).clone();
     let Some(source) = schema
         .get_mut("properties")
@@ -422,7 +417,7 @@ fn annotate_file_input(tool: &mut rmcp::model::Tool) {
         "x-mcp-file".into(),
         serde_json::json!({
             "transferModes": ["inline", "upload"],
-            "maxSize": matrix_media::Limits::default().max_source_bytes,
+            "maxSize": max_size,
         }),
     );
     tool.input_schema = Arc::new(schema);
@@ -431,24 +426,27 @@ fn annotate_file_input(tool: &mut rmcp::model::Tool) {
     // while telling callers references are unavailable is publishing two contracts.
     tool.description = Some(
         "Normalize media into frames the panel can display and hold it, returning an \
-         asset handle. Accepts a base64 data: URI up to 16 KiB — content at or near the \
-         panel's resolution — or a reference to media already delivered through this \
-         server's file transfer, which is how anything larger arrives. Returns the frame \
+         asset handle. Accepts a base64 data: URI, or a reference to media already \
+         delivered through this server's file transfer, which keeps large media out of \
+         the tool call. Returns the frame \
          count and duration so a caller knows what it got without playing it."
             .into(),
     );
 }
 
-fn catalog_tools(files_enabled: bool, s3: bool) -> Vec<Tool> {
+/// `files` is the largest transfer accepted, when transfers are enabled.
+fn catalog_tools(files: Option<u64>, s3: bool) -> Vec<Tool> {
     let mut tools = MatrixHandler::tool_router().list_all();
     tools.retain(|t| s3 || t.name != "prepare_upload");
     tools.sort_by(|a, b| a.name.cmp(&b.name));
     for tool in &mut tools {
         normalize_tool_schemas(tool);
         if s3 && tool.name == "matrix_submit_asset" {
-            tool.description=Some("Hold a media asset without playing it. Pass a data URI up to 16 KiB or the file from prepare_upload as source.".into());
-        } else if files_enabled && tool.name == "matrix_submit_asset" {
-            annotate_file_input(tool);
+            tool.description=Some("Hold a media asset without playing it. Pass a data URI or the file from prepare_upload as source.".into());
+        } else if let Some(max_size) = files
+            && tool.name == "matrix_submit_asset"
+        {
+            annotate_file_input(tool, max_size);
         }
     }
     tools
@@ -646,7 +644,11 @@ impl ServerHandler for MatrixHandler {
                 .await;
         }
         if request.request_state.is_some() {
-            return Err(McpError::invalid_params("Invalid upload state", None));
+            return Err(McpError::invalid_params(
+                "requestState is only for prepare_upload by a client that declares the \
+                 io.modelcontextprotocol/files upload capability",
+                None,
+            ));
         }
         if self.storage.is_some()
             && request.name == "prepare_upload"
@@ -728,7 +730,12 @@ impl ServerHandler for MatrixHandler {
         // The file annotation appears only where the transfer plane can actually
         // receive one. An inline-only deployment therefore does not advertise an
         // upload capability it would then refuse.
-        let mut tools = catalog_tools(self.files.is_some(), self.storage.is_some());
+        let mut tools = catalog_tools(
+            self.files
+                .is_some()
+                .then_some(self.engine.media_limits.max_source_bytes),
+            self.storage.is_some(),
+        );
         if accepts_upload(&context)
             && let Some(tool) = tools.iter_mut().find(|t| t.name == "prepare_upload")
         {
@@ -987,8 +994,8 @@ mod tests {
     #[test]
     fn catalog_schemas_pass_mcp_inspector_portability_rules() {
         let mut findings = Vec::new();
-        for files_enabled in [false, true] {
-            for tool in catalog_tools(files_enabled, false) {
+        for files in [None, Some(1)] {
+            for tool in catalog_tools(files, false) {
                 let mut schemas =
                     vec![("inputSchema", Value::Object((*tool.input_schema).clone()))];
                 if let Some(output) = tool.output_schema {
@@ -996,10 +1003,7 @@ mod tests {
                 }
                 for (kind, schema) in schemas {
                     for rule in inspector_findings(&schema) {
-                        findings.push(format!(
-                            "files={files_enabled} {}.{kind}: {rule}",
-                            tool.name
-                        ));
+                        findings.push(format!("files={files:?} {}.{kind}: {rule}", tool.name));
                     }
                 }
             }

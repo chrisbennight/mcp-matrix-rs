@@ -36,9 +36,9 @@ subprocesses. The example Compose file also drops Linux capabilities, prevents p
 gain, uses a read-only root filesystem, and provides only a temporary `/tmp`.
 
 Set deployment-specific memory, CPU, and process limits based on the configured canvas.
-The default decode path permits up to 24 MiB of stored frames while bounding the
-temporary raw-plus-assembled peak at 48 MiB. The in-memory store retains at most eight
-assets, and each decoder receives a 2 GiB virtual address-space ceiling on Linux. Do not
+By default one decode uses up to 48 MiB for frames, half of which holds the finished
+asset, and the in-memory store holds 192 MiB of assets. Both are
+[settings](configuration.md). The server runs one decode per CPU, and each decoder receives a 2 GiB virtual address-space ceiling on Linux. Do not
 choose a container memory limit without exercising concurrent decode and playback at the
 configured canvas size.
 
@@ -79,8 +79,7 @@ in, so configuring an `http` origin is the operator asserting it.
 
 The staging directory must be **dedicated to one server instance**, and writable — which
 the read-only root filesystem in the example Compose file does not provide by default.
-Mount a `tmpfs` at a path of its own, sized for `MATRIX_FILE_MAX_STAGED` times the 64 MiB
-source ceiling.
+Mount a `tmpfs` at a path of its own. Its size limits how much can be staged at once.
 
 Do not point it at a shared directory such as the container's `/tmp`. Two instances
 sharing one would discard each other's transfers in progress, and nothing coordinates
@@ -97,8 +96,7 @@ whose capacity and contents you can reason about.
 
 Startup discards what a previous run left behind. A process killed without unwinding runs
 no cleanup, so its partial and unconsumed files would otherwise survive with nothing left
-that knows about them: invisible to the sweeper, uncounted against the ceiling, and never
-removed.
+that knows about them: invisible to the sweeper and never removed.
 
 Newly created staging directories are restricted to the server's user, as are the files
 in them.
@@ -111,7 +109,7 @@ authentication, and the operator still owns that boundary.
 ## Network requirements
 
 The server initiates HTTP requests to WLED and sends UDP DDP packets to the configured
-panel. Restrict egress to that device and, when S3 uploads are enabled, HTTPS
+panel. Restrict egress to that device and, when S3 uploads are enabled,
 to the configured storage origin.
 Keep WLED's realtime timeout enabled so an interrupted server returns the panel to its
 ambient behavior instead of freezing the last frame.

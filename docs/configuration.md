@@ -20,7 +20,10 @@ variable listed below. Run `matrix-server --help` for the corresponding option n
 | `MATRIX_FILE_PUBLIC_URL` | no | unset | Public origin this server is reached at. Setting it enables the transfer plane; unset leaves the server inline-only |
 | `MATRIX_FILE_STAGING_DIR` | no | `/tmp/matrix-staging` | Directory transfers are staged in. Created if absent and restricted to the server's own user |
 | `MATRIX_FILE_TTL_SECS` | no | `300` | How long an unused authorization or an unconsumed staged transfer survives |
-| `MATRIX_FILE_MAX_STAGED` | no | `4` | Ceiling on authorizations and staged transfers outstanding at once |
+| `MATRIX_MAX_SOURCE_MB` | no | `64` | Largest accepted media source, inline or transferred |
+| `MATRIX_DECODE_MEMORY_MB` | no | `48` | Frame memory for one decode or text render. It limits how long an asset can be: a 64x64 canvas at 25 fps fits about 80 seconds in the default |
+| `MATRIX_DECODE_TIMEOUT_SECS` | no | `30` | Deadline for one decode |
+| `MATRIX_ASSET_MEMORY_MB` | no | `192` | Memory for stored assets. The oldest are removed to make room for a new one |
 
 The width and height must describe the WLED matrix layout. The server reports the
 dimensions returned by WLED but does not currently reconcile a mismatch automatically.
@@ -44,6 +47,8 @@ The container pins FFmpeg and ffprobe to `/usr/bin`. Override their paths only w
 running the standalone binary with a deliberately selected installation.
 
 ## Decoder address space
+
+The server runs one decode per CPU that it may use. Further submissions wait.
 
 On Linux, each decode runs as a subprocess under an address-space ceiling, so a source
 that declares an enormous frame is refused by the kernel instead of exhausting the
@@ -83,7 +88,7 @@ lever, and it lowers the requirement, but it also costs decode throughput.
 ## S3 uploads
 
 For HTTP clients without native file support, enable the transfer plane below
-and set `MATRIX_S3_ENDPOINT` to a trusted HTTPS origin. Set `MATRIX_S3_REGION`
+and set `MATRIX_S3_ENDPOINT` to a trusted origin. Set `MATRIX_S3_REGION`
 and `MATRIX_S3_BUCKET` for path-style access. Inject `MATRIX_S3_CREDENTIALS_JSON`
 with `accessKeyId` and `secretAccessKey` for a dedicated private bucket with
 read and write access. Configure object expiry and upload limits at the store.
@@ -117,13 +122,13 @@ verified local copy.
 ## The transfer plane
 
 Unset `MATRIX_FILE_PUBLIC_URL` is the default and means inline-only: `matrix_submit_asset`
-takes a `data:` URI up to 16 KiB and nothing else, `files/authorizeUpload` answers
+takes a `data:` URI and nothing else, `files/authorizeUpload` answers
 method-not-found, and the published tool schema says nothing about files. That
 method-not-found is the contract — a file-aware intermediary reads it as "this upstream
 has no native file transfer" and stops asking.
 
 Setting it turns on the receiving side of the draft file-transfer contract, which is how
-media past the inline cap reaches the panel. Four constraints come with it:
+large media stays out of tool arguments. Four constraints come with it:
 
 - **It must be a bare origin, scheme and authority only.** A path, query, or userinfo is
   refused at startup. `https` is the normal choice, and this server does not terminate
@@ -146,8 +151,6 @@ instance — not a shared path such as `/tmp`. The container image declares no v
 it, so mount a `tmpfs` or a volume of its own when the plane is enabled; see
 [deployment](deployment.md#file-staging).
 
-`MATRIX_FILE_MAX_STAGED` bounds outstanding authorizations and staged transfers together,
-and `MATRIX_FILE_TTL_SECS` bounds how long either survives unused. Both exist so a caller
-that authorizes transfers it never completes cannot accumulate disk; a sweeper collects
-what expires. Neither is a rate limit, and this server still has no client
-authentication — the operator owns that boundary.
+The free space in the staging directory limits how much can wait there. A transfer that
+does not fit fails with the file system's error. `MATRIX_FILE_TTL_SECS` sets how long an
+unused authorization or file is kept.

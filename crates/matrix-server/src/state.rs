@@ -25,24 +25,23 @@ pub enum EngineError {
     #[error("nothing is playing")]
     NothingPlaying,
 
+    #[error("playback {requested} is over; {playing} is playing")]
+    OtherPlaying { requested: String, playing: String },
+
     #[error("the panel is unreachable: {0}")]
     Device(String),
 
     #[error("playback failed: {0}")]
     Playback(String),
-
-    #[error("the decode queue is full; retry after current ingests finish")]
-    Busy,
 }
 
 impl EngineError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::UnknownAsset(_) => "matrix_unknown_asset",
-            Self::NothingPlaying => "matrix_nothing_playing",
+            Self::NothingPlaying | Self::OtherPlaying { .. } => "matrix_nothing_playing",
             Self::Device(_) => "matrix_device_unreachable",
             Self::Playback(_) => "matrix_playback_failed",
-            Self::Busy => "matrix_busy",
         }
     }
 }
@@ -54,6 +53,12 @@ pub struct Asset {
     pub sequence: FrameSequence,
     pub source_bytes: u64,
     pub media_type: String,
+}
+
+impl Asset {
+    fn frame_bytes(&self) -> u64 {
+        (self.sequence.len() * self.sequence.canvas().byte_len()) as u64
+    }
 }
 
 /// The describable part of an asset, without its frames.
@@ -98,22 +103,24 @@ struct Playback {
 struct AssetStore {
     by_handle: HashMap<String, Asset>,
     order: std::collections::VecDeque<String>,
+    /// Frame bytes resident across every asset.
+    bytes: u64,
 }
 
-/// Ceiling on resident normalized assets.
-///
-/// Per-ingest limits bound one asset; without an aggregate bound, repeated small
-/// submissions accumulate resident multi-megabyte sequences until available memory is
-/// exhausted. Eight assets at the default per-asset normalized ceiling remains under
-/// 200 MiB before playback and process overhead.
-const MAX_RESIDENT_ASSETS: usize = 8;
+impl AssetStore {
+    fn remove(&mut self, handle: &str) -> bool {
+        let Some(asset) = self.by_handle.remove(handle) else {
+            return false;
+        };
+        self.bytes -= asset.frame_bytes();
+        self.order.retain(|h| h != handle);
+        true
+    }
+}
 
-/// How long a submission may wait for a decode slot before being refused.
-///
-/// Each decode is deadline-bounded, so this covers riding out one full decode ahead in
-/// the queue; a longer queue means the server is saturated and the caller should hear
-/// that rather than hold a request slot indefinitely.
-const DECODE_QUEUE_DEADLINE: Duration = Duration::from_secs(45);
+/// Default memory for resident normalized assets: eight of the largest one the default
+/// decode memory admits.
+pub const DEFAULT_ASSET_MEMORY_BYTES: u64 = 192 * 1024 * 1024;
 
 /// Everything that survives a request.
 #[derive(Debug)]
@@ -124,6 +131,8 @@ pub struct Engine {
     /// `Limits::default()` at each call site so an operator's tuning reaches the
     /// decoder; the address-space ceiling has to track the host FFmpeg runs on.
     pub media_limits: matrix_media::Limits,
+    /// Memory for resident assets; the oldest make room for a new one.
+    asset_memory_bytes: u64,
     wled: WledClient,
     ddp_target: SocketAddr,
     feedback: FpsFeedback,
@@ -141,18 +150,10 @@ pub struct Engine {
     ///
     /// Each decode is individually bounded — deadline, address space, output ceiling —
     /// but nothing in the engine crates limits how many run at once, and each one is a
-    /// subprocess competing with the playout pump for CPU. Two concurrent decodes keep
-    /// a second caller from waiting on the first without letting a burst of submissions
-    /// multiply the per-decode budgets.
+    /// subprocess competing with the playout pump for CPU. One decode per CPU this
+    /// process may use; further submissions wait.
     decodes: tokio::sync::Semaphore,
-    /// Submissions currently waiting for a decode permit; see `acquire_decode_slot`.
-    decode_waiters: AtomicU64,
 }
-
-/// Waiters allowed behind the two decode permits before submissions are refused
-/// outright: enough to absorb a small burst, small enough that a caller's payload never
-/// sits parked behind more than two full decode deadlines.
-const MAX_DECODE_WAITERS: u64 = 4;
 
 /// A random-enough per-process token without a dependency: `RandomState` is seeded from
 /// the platform CSPRNG per instance, and hashing nothing distills that seed to a u64.
@@ -170,26 +171,29 @@ impl Engine {
         wled: WledClient,
         ddp_target: SocketAddr,
     ) -> Arc<Self> {
-        Self::with_media_limits(
+        Self::with_limits(
             canvas,
             target_rate,
             wled,
             ddp_target,
             matrix_media::Limits::default(),
+            DEFAULT_ASSET_MEMORY_BYTES,
         )
     }
 
-    pub fn with_media_limits(
+    pub fn with_limits(
         canvas: Canvas,
         target_rate: Rate,
         wled: WledClient,
         ddp_target: SocketAddr,
         media_limits: matrix_media::Limits,
+        asset_memory_bytes: u64,
     ) -> Arc<Self> {
         Arc::new(Self {
             canvas,
             target_rate,
             media_limits,
+            asset_memory_bytes,
             wled,
             ddp_target,
             feedback: FpsFeedback::new(),
@@ -197,8 +201,9 @@ impl Engine {
             playback: Mutex::new(None),
             counter: AtomicU64::new(1),
             instance: instance_token(),
-            decodes: tokio::sync::Semaphore::new(2),
-            decode_waiters: AtomicU64::new(0),
+            decodes: tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(1, usize::from),
+            ),
         })
     }
 
@@ -210,33 +215,12 @@ impl Engine {
         &self.feedback
     }
 
-    /// Hold a decode slot for the duration of one ingest, or refuse when the queue is
-    /// saturated rather than parking the request indefinitely.
-    ///
-    /// The waiter population is bounded as well as the wait: permits cap running
-    /// decoders, but an unbounded waiter queue would let a burst of submissions park
-    /// request slots and retained payloads behind the deadline. Beyond a short queue
-    /// the honest answer is busy, immediately.
-    pub async fn acquire_decode_slot(
-        &self,
-    ) -> Result<tokio::sync::SemaphorePermit<'_>, EngineError> {
-        struct Waiting<'a>(&'a AtomicU64);
-        impl Drop for Waiting<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::Relaxed);
-            }
-        }
-
-        if self.decode_waiters.fetch_add(1, Ordering::Relaxed) >= MAX_DECODE_WAITERS {
-            self.decode_waiters.fetch_sub(1, Ordering::Relaxed);
-            return Err(EngineError::Busy);
-        }
-        let _waiting = Waiting(&self.decode_waiters);
-
-        tokio::time::timeout(DECODE_QUEUE_DEADLINE, self.decodes.acquire())
+    /// Hold a decode slot for the duration of one ingest, waiting for one if needed.
+    pub async fn acquire_decode_slot(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.decodes
+            .acquire()
             .await
-            .map_err(|_| EngineError::Busy)?
-            .map_err(|_| EngineError::Busy)
+            .expect("the decode semaphore is never closed")
     }
 
     fn mint(&self, prefix: &str) -> String {
@@ -269,17 +253,19 @@ impl Engine {
         asset
     }
 
-    /// Commit an already-assembled asset under the same eviction ceiling.
+    /// Commit an already-assembled asset under the same memory budget.
     pub async fn store_prepared_asset(&self, asset: Asset) {
         let mut store = self.assets.lock().await;
-        // Oldest-first eviction at the ceiling. Playback owns a clone of its sequence,
-        // so evicting the asset that happens to be playing cannot rip frames from the
-        // pump — its handle simply stops resolving.
-        while store.order.len() >= MAX_RESIDENT_ASSETS {
-            if let Some(oldest) = store.order.pop_front() {
-                store.by_handle.remove(&oldest);
-            }
+        // Oldest-first eviction when memory runs out. Playback owns a clone of its
+        // sequence, so evicting the asset that happens to be playing cannot rip frames
+        // from the pump — its handle simply stops resolving.
+        let bytes = asset.frame_bytes();
+        while store.bytes + bytes > self.asset_memory_bytes
+            && let Some(oldest) = store.order.front().cloned()
+        {
+            store.remove(&oldest);
         }
+        store.bytes += bytes;
         store.order.push_back(asset.handle.clone());
         store.by_handle.insert(asset.handle.clone(), asset);
     }
@@ -290,12 +276,7 @@ impl Engine {
 
     /// Remove one asset. True when it was resident.
     pub async fn remove_asset(&self, handle: &str) -> bool {
-        let mut store = self.assets.lock().await;
-        let removed = store.by_handle.remove(handle).is_some();
-        if removed {
-            store.order.retain(|h| h != handle);
-        }
-        removed
+        self.assets.lock().await.remove(handle)
     }
 
     /// Metadata for every resident asset, oldest first. Never clones frame data.
@@ -415,7 +396,10 @@ impl Engine {
         if let Some(requested) = playback_handle
             && requested != current.handle
         {
-            return Err(EngineError::NothingPlaying);
+            return Err(EngineError::OtherPlaying {
+                requested: requested.into(),
+                playing: current.handle.clone(),
+            });
         }
 
         let stopped = current.handle.clone();
@@ -548,57 +532,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_asset_store_evicts_oldest_first_at_its_ceiling() {
-        let engine = engine();
-        let mut handles = Vec::new();
-        for _ in 0..(MAX_RESIDENT_ASSETS + 2) {
-            handles.push(engine.store_asset(sequence(1), 1, "x".into()).await.handle);
-        }
-
-        assert_eq!(engine.asset_count().await, MAX_RESIDENT_ASSETS);
-        assert!(
-            engine.asset(&handles[0]).await.is_none(),
-            "the oldest asset must be evicted"
+    async fn the_asset_store_evicts_oldest_first_when_its_memory_is_used_up() {
+        let engine = Engine::with_limits(
+            canvas(),
+            Rate::new(25).expect("valid"),
+            WledClient::new("http://127.0.0.1:1", Duration::from_millis(50)).expect("valid"),
+            "127.0.0.1:4048".parse().expect("valid"),
+            matrix_media::Limits::default(),
+            canvas().byte_len() as u64 * 10,
         );
-        assert!(
-            engine.asset(&handles[1]).await.is_none(),
-            "the second oldest must be evicted"
-        );
-        assert!(
-            engine
-                .asset(handles.last().expect("stored"))
-                .await
-                .is_some(),
-            "the newest asset must stay resident"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_saturated_decode_queue_refuses_immediately_rather_than_parking() {
-        let engine = engine();
-
-        // Occupy both permits, then fill the waiter allowance.
-        let _held_a = engine.acquire_decode_slot().await.expect("first permit");
-        let _held_b = engine.acquire_decode_slot().await.expect("second permit");
-        let mut waiters = Vec::new();
-        for _ in 0..MAX_DECODE_WAITERS {
-            let engine = engine.clone();
-            waiters.push(tokio::spawn(async move {
-                let _ = engine.acquire_decode_slot().await;
-            }));
+        let oldest = engine.store_asset(sequence(4), 1, "x".into()).await.handle;
+        for _ in 0..6 {
+            engine.store_asset(sequence(1), 1, "x".into()).await;
         }
-        // Let the waiters register before the assertion.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(engine.asset_count().await, 7, "ten frames fit");
 
-        let refused = tokio::time::timeout(Duration::from_secs(1), engine.acquire_decode_slot())
-            .await
-            .expect("the refusal must be immediate, not a 45-second park")
-            .expect_err("the queue is full");
-        assert_eq!(refused.code(), "matrix_busy");
-
-        for waiter in waiters {
-            waiter.abort();
-        }
+        let newest = engine.store_asset(sequence(1), 1, "x".into()).await.handle;
+        assert!(engine.asset(&oldest).await.is_none());
+        assert!(engine.asset(&newest).await.is_some());
+        assert_eq!(engine.asset_count().await, 7, "only the oldest made room");
     }
 
     #[tokio::test]

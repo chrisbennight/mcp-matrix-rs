@@ -19,9 +19,7 @@ pub mod decode;
 pub mod ffmpeg;
 pub mod limits;
 
-pub use decode::{
-    DEFAULT_FFMPEG_BIN, Probed, Source, decode, preflight, probe_and_check_dimensions,
-};
+pub use decode::{DEFAULT_FFMPEG_BIN, Source, decode};
 pub use limits::{LimitError, Limits};
 
 use matrix_frame::{Canvas, Frame, FrameError, FrameSequence, Rate};
@@ -109,13 +107,11 @@ pub fn sequence_from_owned(
     sequence_from_raw(&raw, params)
 }
 
-/// Every ceiling on assembly, checked from the length alone so it can run before any
+/// The ceiling on assembly, checked from the length alone so it can run before any
 /// byte is copied.
 ///
-/// Both ceilings, not just the frame count: the decoder pre-bounds its own buffer, but
-/// the assembly functions are exported and a caller reaching them directly must get the
-/// same contract — 1,500 frames of a 256x256 canvas passes the frame cap while being an
-/// order of magnitude past the byte budget.
+/// The decoder pre-bounds its own buffer, but the assembly functions are exported and a
+/// caller reaching them directly must get the same contract.
 fn validated_frame_count(raw_len: usize, params: &NormalizeParams) -> Result<usize, MediaError> {
     let frame_len = params.canvas.byte_len();
     let remainder = raw_len % frame_len;
@@ -128,9 +124,7 @@ fn validated_frame_count(raw_len: usize, params: &NormalizeParams) -> Result<usi
         return Err(MediaError::NoFrames);
     }
 
-    let cap = params
-        .limits
-        .frame_cap_for_frame_size(params.rate.fps(), frame_len);
+    let cap = params.limits.frame_cap(frame_len);
     if cap == 0 {
         return Err(MediaError::Limit(LimitError::FrameExceedsMemoryCeiling {
             frame_bytes: frame_len,
@@ -234,24 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn output_over_the_frame_cap_is_refused_even_if_ffmpeg_ignored_its_own_limit() {
-        let params = NormalizeParams {
-            limits: Limits {
-                max_frames: 10,
-                ..Limits::default()
-            },
-            ..params()
-        };
-        let err = sequence_from_raw(&raw_frames(11, &params), &params)
-            .expect_err("the cap is enforced on output, not only on the argv");
-        assert_eq!(err.code(), "media_too_many_frames");
-    }
-
-    #[test]
-    fn output_within_the_frame_cap_but_over_the_byte_ceiling_is_refused() {
-        // The frame count alone is not the contract: a large enough canvas exceeds the
-        // memory budget while well under max_frames. Five 64x64 frames fit the default
-        // frame cap easily; a ceiling sized for four must still refuse them.
+    fn output_over_the_memory_budget_is_refused() {
         let stride = Canvas::new(64, 64).expect("valid").byte_len() as u64;
         let params = NormalizeParams {
             limits: Limits {
@@ -266,7 +243,7 @@ mod tests {
         assert_eq!(at_the_ceiling.len(), 4);
 
         let err = sequence_from_raw(&raw_frames(5, &params), &params)
-            .expect_err("the byte ceiling binds before the frame cap");
+            .expect_err("a fifth frame is over the budget");
         assert_eq!(err.code(), "media_too_many_frames");
     }
 

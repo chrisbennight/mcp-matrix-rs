@@ -78,9 +78,9 @@ An alert screen readable from across the room: incident header and count, affect
 
 - MCP `2026-07-28` over Streamable HTTP at `/mcp`, or over stdio (`--stdio`) for
   clients without remote MCP support
-- centered and scrolling text; input is capped at 100 characters, and long marquees
-  must also fit the configured frame budget
-- multi-region text layouts: up to 16 non-overlapping rectangles of fixed or
+- centered and scrolling text; the length of a marquee is limited by the configured
+  decode memory
+- multi-region text layouts: non-overlapping rectangles of fixed or
   scrolling text composed into one animated package; a scroller can cross once or
   `repeat` with a `phase` offset, so regions animate continuously and appear to
   loop independently
@@ -89,10 +89,9 @@ An alert screen readable from across the room: incident header and count, affect
 - software power clamping before frames reach the panel
 - power, brightness, playback, asset, status, and device tools
 
-Media submitted in a tool argument is limited to a 16 KiB base64 `data:` URI, which fits
-text and native-resolution still images. Anything needing a downscale — a GIF or a video
-— is by definition larger, and reaches the panel through the transfer plane instead: a
-trusted intermediary obtains a single-use upload authorization, streams the media to this
+Media can be submitted in a tool argument as a base64 `data:` URI, which suits
+native-resolution still images. Larger media such as a GIF or a video can reach the panel
+through the transfer plane instead: a trusted intermediary obtains a single-use upload authorization, streams the media to this
 server directly, and a later `matrix_submit_asset` names the result. The bytes never
 appear in a tool argument or in model context.
 
@@ -210,7 +209,7 @@ A typical session from the client:
    headroom before displaying content.
 2. `matrix_show_text` with `{"text": "HELLO"}` — text that fits shows as a centered
    still; longer text scrolls as a marquee until stopped.
-3. `matrix_submit_asset` with a base64 `data:` URI (16 KiB limit) or with a reference
+3. `matrix_submit_asset` with a base64 `data:` URI or with a reference
    staged through the transfer plane, then `matrix_play` with the returned asset handle.
    Either can be written as a bare URI string or as an object carrying that URI, and all
    four combinations return the same report.

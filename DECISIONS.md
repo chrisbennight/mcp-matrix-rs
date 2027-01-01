@@ -129,7 +129,7 @@ where the glyphs are visible but still advance as if no seam existed.
 
 ## Native media transfers push to the server
 
-The obvious way to accept media past the inline cap is to take a URL and fetch it. That
+The obvious way to accept media outside a tool argument is to take a URL and fetch it. That
 is the confused-deputy pattern this server refuses: the caller chose the destination, the
 caller can be prompt-injected, and dereferencing it would make this server their user
 agent. The blast radius is small — the worst case is an attacker's picture on a wall —
@@ -146,7 +146,7 @@ already expects an upstream to do.
 Some gateways cannot push native files. For them the optional S3 route accepts
 the cost of a storage credential and outbound client confined to an operator's
 private store. A random key and verified subject must match a live ticket
-before any read. Both paths share local staging limits, byte checks and decoder.
+before any read. Both paths share local staging, byte checks and decoder.
 The store enforces its own capacity and object expiry independently.
 
 The cost is that the plane only works where this server is reachable at a hostname an
@@ -185,9 +185,9 @@ server has no client authentication, and the ticket is the only thing linking th
 
 Ticket identifiers and transfer credentials therefore come from the platform CSPRNG, the
 credential is stored hashed and compared in constant time, and it travels in a request
-header rather than the descriptor URL so it stays out of proxy access logs. An unknown
-ticket and a wrong credential return the same refusal, because distinguishing them would
-confirm which identifiers exist.
+header rather than the descriptor URL so it stays out of proxy access logs. A
+refusal says whether the ticket is unknown, expired or presented with another
+credential, so a caller can correct it. The identifiers are too long to guess.
 
 None of that is a substitute for the operator's boundary. It bounds what a leaked
 descriptor is worth — one transfer, of one declared size and digest, for a few minutes.

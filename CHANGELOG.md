@@ -6,8 +6,26 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- `/mcp/agw` also accepts a signed RS256 token, configured with the four
+  `MATRIX_AUTHENTIK_*` settings, and the shared key without `X-Forwarded-User`.
+- `MATRIX_MAX_SOURCE_MB`, `MATRIX_DECODE_MEMORY_MB`, `MATRIX_DECODE_TIMEOUT_SECS` and
+  `MATRIX_ASSET_MEMORY_MB`.
+
+### Removed
+
+- The limits of 16 KiB for inline media, 100 characters, 16 regions, text scale 4,
+  one pixel of scrolling per frame, 60 seconds or 1,800 frames, 8192 source pixels per
+  side, eight stored assets, and a decode queue of four. Memory, disk space and CPU
+  limit these now.
+- `MATRIX_FILE_MAX_STAGED`. The free space in the staging directory is the limit.
+
 ### Changed
 
+- Refusals state their cause: why a caller, upload reference or requestState is refused,
+  and what WLED, FFmpeg, ffprobe or the object store answered. The transfer route returns
+  a specific code and a message instead of `matrix_file_unauthorized`.
 - Every merge to `main` that changes the image publishes it as `sha-<commit>`. Version
   tags name that published image instead of building another one.
 

@@ -45,7 +45,15 @@ pub fn router(
             StreamableHttpServerConfig::default()
                 .with_legacy_session_mode(false)
                 .with_json_response(true)
-                .with_allowed_hosts(allowed_hosts.clone()),
+                .with_allowed_hosts(allowed_hosts.clone())
+                // Room for the largest source as base64, and the rest of the request.
+                .with_max_request_body_bytes(
+                    usize::try_from(engine.media_limits.max_source_bytes)
+                        .unwrap_or(usize::MAX)
+                        .saturating_mul(4)
+                        / 3
+                        + 1024 * 1024,
+                ),
         )
     };
 

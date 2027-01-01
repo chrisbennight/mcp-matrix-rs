@@ -60,10 +60,8 @@ pub fn decode_argv(canvas: Canvas, rate: Rate, limits: &Limits) -> Vec<String> {
         "explode".into(),
         "-i".into(),
         "pipe:0".into(),
-        // Decode the same stream the probe measured. Automatic selection picks the
-        // "best" video stream, which need not be v:0, so a source carrying a small
-        // first stream and a huge second one would be cleared by the probe and then
-        // decoded from the stream the probe never saw.
+        // The first video stream. Automatic selection picks the "best" one, so which
+        // stream of a multi-stream source plays would depend on its contents.
         "-map".into(),
         "0:v:0".into(),
         "-vf".into(),
@@ -81,7 +79,7 @@ pub fn decode_argv(canvas: Canvas, rate: Rate, limits: &Limits) -> Vec<String> {
         // still stops the decode promptly, so dropping `-t` costs nothing in work done.
         "-frames:v".into(),
         limits
-            .effective_frame_cap(rate.fps())
+            .frame_cap(canvas.byte_len())
             .saturating_add(1)
             .to_string(),
         "-f".into(),
@@ -92,12 +90,8 @@ pub fn decode_argv(canvas: Canvas, rate: Rate, limits: &Limits) -> Vec<String> {
     ]
 }
 
-/// Build the argv for probing a source's real dimensions.
-///
-/// The declared-dimension check can only bound what a caller claims. A small payload
-/// can declare an enormous frame internally, and FFmpeg allocates for that before the
-/// scale filter reduces anything, so the limit is worth nothing without reading the
-/// dimensions out of the media itself.
+/// Build the argv for probing a source's duration, which refuses a source that cannot fit
+/// the memory budget before any of it is decoded.
 ///
 /// Confined to the pipe protocol for the same reason the decode is.
 pub fn probe_argv() -> Vec<String> {
@@ -106,42 +100,22 @@ pub fn probe_argv() -> Vec<String> {
         "error".into(),
         "-protocol_whitelist".into(),
         "pipe".into(),
-        "-select_streams".into(),
-        "v:0".into(),
-        // Dimensions and duration in one call. A second probe to learn the duration
-        // would double the process cost of the cheapest check in the pipeline.
         "-show_entries".into(),
-        "stream=width,height:format=duration".into(),
+        "format=duration".into(),
         "-of".into(),
-        "csv=p=0:s=x".into(),
+        "csv=p=0".into(),
         "pipe:0".into(),
     ]
 }
 
-/// Parse `WIDTHxHEIGHT` from the first non-empty line of a probe's stdout.
-pub fn parse_probe_dimensions(raw: &str) -> Option<(u32, u32)> {
-    let line = raw.lines().find(|l| !l.trim().is_empty())?;
-    let (w, h) = line.trim().split_once('x')?;
-    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
-}
-
-/// Parse the container duration from the second non-empty line of a probe's stdout.
+/// Parse the container duration from a probe's stdout.
 ///
 /// Absent for a still image and reported as `N/A` by some containers, so a missing
 /// value is `None` rather than an error: the frame cap still bounds the decode, and
 /// refusing every source whose duration cannot be read would reject ordinary stills.
 pub fn parse_probe_duration(raw: &str) -> Option<std::time::Duration> {
-    let line = raw.lines().filter(|l| !l.trim().is_empty()).nth(1)?;
-    let seconds: f64 = line.trim().parse().ok()?;
-    // Duration::from_secs_f64 panics for finite values past its range, and this figure
-    // comes from a probe reading untrusted metadata. A century is far beyond anything
-    // the caps admit, so treating a larger claim as unreadable loses nothing and keeps
-    // an absurd number from unwinding the decode.
-    const MAX_PLAUSIBLE_SECONDS: f64 = 100.0 * 365.0 * 24.0 * 3600.0;
-    if !seconds.is_finite() || !(0.0..=MAX_PLAUSIBLE_SECONDS).contains(&seconds) {
-        return None;
-    }
-    Some(std::time::Duration::from_secs_f64(seconds))
+    // Fallible: the figure is untrusted metadata and may be negative or not finite.
+    std::time::Duration::try_from_secs_f64(raw.trim().parse().ok()?).ok()
 }
 
 /// Split a raw RGB24 stream into whole frames.
@@ -239,15 +213,14 @@ mod tests {
     }
 
     #[test]
-    fn the_effective_cap_plus_one_is_the_only_output_bound() {
+    fn one_frame_past_the_memory_budget_is_the_only_output_bound() {
         let limits = Limits {
-            max_duration: std::time::Duration::from_secs(12),
-            max_frames: 300,
+            // Halved by assembly, this holds 300 frames.
+            max_normalized_bytes: 600 * m1().byte_len() as u64,
             ..Limits::default()
         };
         let args = decode_argv(m1(), Rate::new(25).expect("valid"), &limits);
-        // 12 s at 25 fps is 300 frames, which binds before the 300-frame cap; one past
-        // that is what makes an over-limit source observable.
+        // One past the budget is what makes an over-limit source observable.
         assert_eq!(value_after(&args, "-frames:v").as_deref(), Some("301"));
         assert!(
             !args.iter().any(|a| a == "-t"),
@@ -261,17 +234,6 @@ mod tests {
         for flag in ["-an", "-sn", "-dn"] {
             assert!(args.iter().any(|a| a == flag), "{flag} must be present");
         }
-    }
-
-    #[test]
-    fn the_decode_is_pinned_to_the_stream_the_probe_measures() {
-        let args = argv();
-        assert_eq!(value_after(&args, "-map").as_deref(), Some("0:v:0"));
-        // The probe selects the same stream; the two must not drift apart.
-        assert_eq!(
-            value_after(&probe_argv(), "-select_streams").as_deref(),
-            Some("v:0")
-        );
     }
 
     #[test]
@@ -306,20 +268,13 @@ mod tests {
     }
 
     #[test]
-    fn probe_output_parses_into_dimensions() {
-        assert_eq!(parse_probe_dimensions("1920x1080\n"), Some((1920, 1080)));
-        assert_eq!(parse_probe_dimensions("  64x64  "), Some((64, 64)));
-        assert_eq!(parse_probe_dimensions("\n1920x1080\n"), Some((1920, 1080)));
-    }
-
-    #[test]
     fn probe_output_parses_a_duration_when_the_container_reports_one() {
         assert_eq!(
-            parse_probe_duration("1920x1080\n12.5\n"),
+            parse_probe_duration("12.5\n"),
             Some(std::time::Duration::from_millis(12_500))
         );
         assert_eq!(
-            parse_probe_duration("64x64\n0.04\n"),
+            parse_probe_duration("0.04\n"),
             Some(std::time::Duration::from_millis(40))
         );
     }
@@ -328,37 +283,15 @@ mod tests {
     fn a_source_without_a_readable_duration_yields_none_rather_than_an_error() {
         // A still image reports no duration, and some containers write N/A. The frame
         // cap still bounds those; refusing them here would reject ordinary stills.
-        for raw in ["1920x1080\n", "1920x1080\nN/A\n", "1920x1080\n-1\n", ""] {
+        for raw in ["N/A\n", "-1\n", ""] {
             assert_eq!(parse_probe_duration(raw), None, "input {raw:?}");
         }
     }
 
     #[test]
     fn an_extreme_duration_is_unreadable_rather_than_a_panic() {
-        // Duration::from_secs_f64 panics past its range; this figure is untrusted.
-        for raw in [
-            "64x64\n1e300\n",
-            "64x64\n99999999999999999999\n",
-            "64x64\ninf\n",
-            "64x64\nNaN\n",
-        ] {
+        for raw in ["1e300\n", "99999999999999999999\n", "inf\n", "NaN\n"] {
             assert_eq!(parse_probe_duration(raw), None, "input {raw:?}");
-        }
-    }
-
-    #[test]
-    fn the_probe_asks_for_duration_alongside_dimensions() {
-        let args = probe_argv();
-        assert_eq!(
-            value_after(&args, "-show_entries").as_deref(),
-            Some("stream=width,height:format=duration")
-        );
-    }
-
-    #[test]
-    fn unparseable_probe_output_yields_no_dimensions() {
-        for raw in ["", "\n", "not-a-size", "1920", "axb"] {
-            assert_eq!(parse_probe_dimensions(raw), None, "input {raw:?}");
         }
     }
 
