@@ -55,7 +55,7 @@ struct Args {
     max_source_mb: u64,
 
     /// Longest accepted media source, in seconds.
-    #[arg(long, env = "MATRIX_MAX_DURATION_SECS", default_value_t = matrix_media::Limits::default().max_duration.as_secs())]
+    #[arg(long, env = "MATRIX_MAX_DURATION_SECS", value_parser = clap::value_parser!(u64).range(1..), default_value_t = matrix_media::Limits::default().max_duration.as_secs())]
     max_duration_secs: u64,
 
     /// Largest accepted width or height of a media source, in pixels.
@@ -63,7 +63,7 @@ struct Args {
     max_source_dimension: u32,
 
     /// Most frames in one asset.
-    #[arg(long, env = "MATRIX_MAX_FRAMES", default_value_t = matrix_media::Limits::default().max_frames)]
+    #[arg(long, env = "MATRIX_MAX_FRAMES", value_parser = clap::value_parser!(u64).range(1..), default_value_t = matrix_media::Limits::default().max_frames)]
     max_frames: u64,
 
     /// Memory one decode may use for its frames, in MiB. An asset keeps at most half.

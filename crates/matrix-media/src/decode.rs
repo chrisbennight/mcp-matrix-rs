@@ -233,15 +233,17 @@ fn strip_environment(command: &mut Command) {
     command.env_clear();
 }
 
-/// Read what a child says, to the end, and keep the last 8 KiB. The reason it stopped
-/// comes last, and a child blocks on a pipe that nobody empties.
+/// Read what a child says, to the end, because it blocks on a pipe that nobody empties.
+/// The first and last 4 KiB are kept: the first error and the reason it stopped.
 fn drain_stderr(mut stderr: tokio::process::ChildStderr) -> tokio::task::JoinHandle<String> {
     tokio::spawn(async move {
         let mut kept = Vec::new();
         let mut chunk = [0u8; 4096];
         while let Ok(n @ 1..) = stderr.read(&mut chunk).await {
             kept.extend_from_slice(&chunk[..n]);
-            kept.drain(..kept.len().saturating_sub(8192));
+            if kept.len() > 8192 {
+                kept.drain(4096..kept.len() - 4096);
+            }
         }
         String::from_utf8_lossy(&kept).trim().to_owned()
     })
