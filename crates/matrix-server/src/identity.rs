@@ -222,7 +222,11 @@ impl TokenVerifier {
             for (index, jwk) in set.keys.into_iter().enumerate() {
                 match signing_key(jwk) {
                     Ok((id, key)) => drop(keys.insert(id, key)),
-                    Err(error) => unusable.push(format!("key {}: {error:#}", index + 1)),
+                    Err(error) => {
+                        let reason = format!("key {}: {error:#}", index + 1);
+                        tracing::warn!(reason, "skipped a published key");
+                        unusable.push(reason);
+                    }
                 }
             }
             ensure!(
