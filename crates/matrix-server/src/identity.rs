@@ -10,7 +10,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use jsonwebtoken::{
-    Algorithm, AlgorithmFamily, DecodingKey, Validation, decode, decode_header, jwk::JwkSet,
+    Algorithm, AlgorithmFamily, DecodingKey, Validation, decode, decode_header,
+    jwk::{JwkSet, PublicKeyUse},
 };
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -173,10 +174,18 @@ impl TokenVerifier {
             let usable = set.keys.iter().filter_map(|jwk| {
                 let key = DecodingKey::from_jwk(jwk).ok()?;
                 let id = jwk.common.key_id.clone()?;
-                (key.family() == AlgorithmFamily::Rsa).then_some((id, key))
+                // RFC 7517, section 4.2: a key may be marked for another use than signatures.
+                let signs = matches!(
+                    jwk.common.public_key_use,
+                    None | Some(PublicKeyUse::Signature)
+                );
+                (signs && key.family() == AlgorithmFamily::Rsa).then_some((id, key))
             });
             let keys: HashMap<_, _> = usable.collect();
-            ensure!(!keys.is_empty(), "the answer has no RSA key with a key ID");
+            ensure!(
+                !keys.is_empty(),
+                "the answer has no RSA signing key with a key ID"
+            );
             Ok(keys)
         }
         .await
@@ -243,7 +252,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_gateway_endpoint_accepts_the_shared_bearer_or_a_signed_token() {
-        let jwks = json!({"keys":[{"kty":"RSA","alg":"RS256","use":"sig","kid":"test","n":SIGNING_MODULUS,"e":"AQAB"}]});
+        let jwks = json!({"keys":[{"kty":"RSA","alg":"RS256","use":"sig","kid":"test","n":SIGNING_MODULUS,"e":"AQAB"},
+            {"kty":"RSA","use":"enc","kid":"encryption","n":SIGNING_MODULUS,"e":"AQAB"}]});
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         // The server loads the keys at start-up, so they are served first.
@@ -265,6 +275,11 @@ mod tests {
         let auth = CallerAuth::new("fixture".into(), Some(settings))
             .await
             .unwrap();
+        let keys = &auth.verifier.as_ref().unwrap().keys;
+        assert!(
+            keys.keys().eq(["test"]),
+            "an encryption key is not a signing key"
+        );
         let storage = Storage::new(client, "media".into(), auth);
         let app = axum::Router::new()
             .route("/mcp/agw", axum::routing::post(|| async { "in" }))
