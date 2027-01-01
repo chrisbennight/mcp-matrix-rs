@@ -89,8 +89,9 @@ with `accessKeyId` and `secretAccessKey` for a dedicated private bucket with
 read and write access. Configure object expiry and upload limits at the store.
 
 `/mcp/agw` accepts the shared key `MATRIX_AGW_BEARER`. A gateway that uses this key
-removes `X-MCP-Identity` and overwrites `X-Forwarded-User` with the verified user.
-Without `X-Forwarded-User` the caller is `shared-key`. Keep `/mcp` private. Playback and stored assets remain shared.
+removes `X-MCP-Identity` and overwrites `X-Forwarded-User` with one verified user from one issuer.
+Without `X-Forwarded-User` the caller is `shared-key`. An upload belongs to the user and
+sign-in method that prepared it. Keep `/mcp` private. Playback and stored assets remain shared.
 
 To also accept a signed RS256 token on `/mcp/agw`, set `MATRIX_AUTHENTIK_ISSUER`,
 `MATRIX_AUTHENTIK_JWKS_URL`, `MATRIX_AUTHENTIK_AUDIENCE` and `MATRIX_AUTHENTIK_ACTOR`.

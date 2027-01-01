@@ -2,7 +2,7 @@
 //! that a gateway signs for one caller and this server.
 
 use crate::files::s3::{Storage, Subject};
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{Context as _, anyhow, bail, ensure};
 use axum::{
     extract::{Request, State},
     http::{HeaderMap, StatusCode},
@@ -14,7 +14,7 @@ use jsonwebtoken::{
     jwk::{AlgorithmParameters, Jwk, KeyAlgorithm, KeyOperations, PublicKeyUse},
 };
 use serde::Deserialize;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 
 /// Who signs the tokens, for whom, and where the public keys are.
@@ -62,6 +62,8 @@ pub struct CallerAuth {
 struct Caller {
     /// Absent when the shared bearer came without a user.
     user: Option<String>,
+    /// The owner of this caller's uploads.
+    subject: Subject,
     /// The calling program, which only a signed token names.
     program: Option<String>,
 }
@@ -99,6 +101,7 @@ impl CallerAuth {
             );
             return Ok(Caller {
                 user: user.map(Into::into),
+                subject: Subject::new("shared key", user),
                 program: None,
             });
         }
@@ -110,6 +113,7 @@ impl CallerAuth {
             .verify(token)
             .context("the bearer is neither the shared key nor a valid signed token")?;
         Ok(Caller {
+            subject: Subject::new("signed token", Some(&claims.sub)),
             user: Some(claims.sub),
             program: claims.act.act.map(|program| program.sub),
         })
@@ -136,13 +140,12 @@ pub(crate) async fn authenticate(
 ) -> Response {
     match storage.auth.identify(request.headers()) {
         Ok(caller) => {
-            let user = caller.user.as_deref();
             tracing::info!(
-                user = user.unwrap_or("shared-key"),
+                user = caller.user.as_deref().unwrap_or("shared-key"),
                 program = caller.program,
                 "caller"
             );
-            request.extensions_mut().insert(Subject::new(user));
+            request.extensions_mut().insert(caller.subject);
             next.run(request).await
         }
         Err(error) => {
@@ -173,8 +176,8 @@ struct Program {
 
 struct TokenVerifier {
     settings: SignedTokenSettings,
-    /// The issuer's RSA keys by key ID, downloaded once.
-    keys: HashMap<String, DecodingKey>,
+    /// The issuer's RS256 keys with their IDs, downloaded once.
+    keys: Vec<(Option<String>, DecodingKey)>,
 }
 
 #[derive(Deserialize)]
@@ -182,9 +185,9 @@ struct KeySet {
     keys: Vec<serde_json::Value>,
 }
 
-/// A key and its ID, or the reason it cannot verify RS256 signatures. The marks
+/// A key and its ID, if it has one, or the reason it cannot verify RS256 signatures. The marks
 /// for use, operations and algorithm are those of RFC 7517, sections 4.2 to 4.4.
-fn signing_key(jwk: serde_json::Value) -> anyhow::Result<(String, DecodingKey)> {
+fn signing_key(jwk: serde_json::Value) -> anyhow::Result<(Option<String>, DecodingKey)> {
     let jwk: Jwk = serde_json::from_value(jwk)?;
     let marks = &jwk.common;
     ensure!(
@@ -204,7 +207,7 @@ fn signing_key(jwk: serde_json::Value) -> anyhow::Result<(String, DecodingKey)> 
         "it is not for RS256"
     );
     let key = DecodingKey::from_jwk(&jwk)?;
-    Ok((jwk.common.key_id.context("it has no key ID")?, key))
+    Ok((jwk.common.key_id, key))
 }
 
 impl TokenVerifier {
@@ -217,11 +220,11 @@ impl TokenVerifier {
                 .build()?;
             let request = client.get(settings.jwks_url.clone());
             let set: KeySet = request.send().await?.error_for_status()?.json().await?;
-            let mut keys = HashMap::new();
+            let mut keys = Vec::new();
             let mut unusable = Vec::new();
             for (index, jwk) in set.keys.into_iter().enumerate() {
                 match signing_key(jwk) {
-                    Ok((id, key)) => drop(keys.insert(id, key)),
+                    Ok(key) => keys.push(key),
                     Err(error) => {
                         let reason = format!("key {}: {error:#}", index + 1);
                         tracing::warn!(reason, "skipped a published key");
@@ -252,18 +255,24 @@ impl TokenVerifier {
     fn verify(&self, token: &str) -> anyhow::Result<Claims> {
         let header = decode_header(token)?;
         ensure!(header.alg == Algorithm::RS256, "the algorithm is not RS256");
-        let kid = header.kid.context("the token names no key")?;
-        let key = self
-            .keys
-            .get(&kid)
-            .with_context(|| format!("unknown signing key {kid:?}"))?;
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&[&self.settings.issuer]);
         validation.set_audience(&[&self.settings.audience]);
         validation.set_required_spec_claims(&["iss", "sub", "aud", "exp"]);
         validation.validate_nbf = true;
         validation.leeway = 30;
-        let claims = decode::<Claims>(token, key, &validation)?.claims;
+        // A key ID is optional in a token (RFC 7515, section 4.1.4) and on a key, where
+        // it also need not be unique (RFC 7517, section 4.5).
+        let mut result = Err(anyhow!("unknown signing key {:?}", header.kid));
+        for (id, key) in &self.keys {
+            if header.kid.is_none() || id.is_none() || header.kid == *id {
+                result = decode::<Claims>(token, key, &validation).map_err(Into::into);
+                if result.is_ok() {
+                    break;
+                }
+            }
+        }
+        let claims = result?.claims;
         ensure!(claims.act.sub == self.settings.actor, "wrong actor");
         ensure!(!claims.sub.trim().is_empty(), "the token names no user");
         Ok(claims)
@@ -329,7 +338,7 @@ mod tests {
             .unwrap();
         let keys = &auth.verifier.as_ref().unwrap().keys;
         assert!(
-            keys.keys().eq(["test"]),
+            keys.iter().map(|(id, _)| id.as_deref()).eq([Some("test")]),
             "only the key for RS256 signatures is used"
         );
         let storage = Storage::new(client, "media".into(), auth);
@@ -348,16 +357,20 @@ mod tests {
                 headers.insert("x-forwarded-user", user.parse().unwrap());
             }
             let caller = storage.auth.identify(&headers).unwrap();
-            (caller.user, caller.program)
+            (caller.user, caller.program, caller.subject)
         };
-        assert_eq!(identify("fixture", None), (None, None));
-        assert!(Subject::new(None) != Subject::new(Some("shared-key")));
-        assert_eq!(identify("fixture", Some("bob")), (Some("bob".into()), None));
-        let signed = signed_token(json!({}));
-        assert_eq!(
-            identify(&signed, Some("bob")),
-            (Some("alice".into()), Some("program".into()))
+        let shared = |user| Subject::new("shared key", user);
+        assert!(identify("fixture", None) == (None, None, shared(None)));
+        assert!(
+            identify("fixture", Some("bob")) == (Some("bob".into()), None, shared(Some("bob")))
         );
+        let signed = signed_token(json!({}));
+        let (user, program, subject) = identify(&signed, Some("bob"));
+        assert_eq!(
+            (user.as_deref(), program.as_deref()),
+            (Some("alice"), Some("program"))
+        );
+        assert!(subject != shared(Some("alice")) && shared(None) != shared(Some("shared-key")));
 
         let post = async |token: &str| {
             let reply = reqwest::Client::new()

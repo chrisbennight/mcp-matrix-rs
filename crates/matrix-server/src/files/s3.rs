@@ -28,9 +28,12 @@ pub struct Upload {
 pub struct Subject(pub(super) [u8; 32]);
 
 impl Subject {
-    /// A named user is never empty, so a caller without a name shares no subject with one.
-    pub(crate) fn new(user: Option<&str>) -> Self {
-        Self(sha256(user.unwrap_or_default().as_bytes()))
+    /// One user of one sign-in method. A named user is never empty, so a caller without
+    /// a name shares no subject with one.
+    pub(crate) fn new(method: &str, user: Option<&str>) -> Self {
+        Self(sha256(
+            format!("{method}\n{}", user.unwrap_or_default()).as_bytes(),
+        ))
     }
 }
 
