@@ -309,7 +309,9 @@ fn drain_stderr(mut stderr: ChildStderr, memory: u64) -> tokio::task::JoinHandle
     tokio::spawn(async move {
         let mut kept = Vec::new();
         let _ = (&mut stderr).take(memory).read_to_end(&mut kept).await;
-        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        if let Ok(cut @ 1..) = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await {
+            kept.extend(format!("\n[cut: {cut} more bytes, over MATRIX_DECODE_MEMORY_MB]").bytes());
+        }
         kept
     })
 }

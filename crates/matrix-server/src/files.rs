@@ -78,6 +78,9 @@ pub enum FileError {
     #[error("unsupported digest algorithm {0:?}")]
     UnsupportedDigest(String),
 
+    #[error("the media type is invalid: RFC 6838 allows 127 characters each for type and subtype")]
+    BadMediaType,
+
     #[error("staging failed: {0}")]
     Staging(String),
 }
@@ -93,6 +96,7 @@ impl FileError {
             Self::DigestMismatch => "matrix_file_digest_mismatch",
             Self::BadDigest => "matrix_file_bad_digest",
             Self::UnsupportedDigest(_) => "matrix_file_unsupported_digest",
+            Self::BadMediaType => "matrix_file_bad_media_type",
             Self::Staging(_) => "matrix_file_staging_failed",
         }
     }
@@ -105,12 +109,24 @@ impl FileError {
             Self::DeclaredTooLarge { .. } | Self::SizeMismatch { .. } => {
                 StatusCode::PAYLOAD_TOO_LARGE
             }
-            Self::DigestMismatch | Self::BadDigest | Self::UnsupportedDigest(_) => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::DigestMismatch
+            | Self::BadDigest
+            | Self::UnsupportedDigest(_)
+            | Self::BadMediaType => StatusCode::BAD_REQUEST,
             Self::Staging(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
+}
+
+/// The type and subtype of a caller's media type, without its parameters.
+pub(crate) fn media_type(value: Option<&str>) -> Result<String, FileError> {
+    let value = value.unwrap_or("application/octet-stream");
+    let name = value.split(';').next().unwrap_or_default().trim();
+    let (kind, subtype) = name.split_once('/').unwrap_or((name, ""));
+    if kind.len() > 127 || subtype.len() > 127 {
+        return Err(FileError::BadMediaType);
+    }
+    Ok(name.into())
 }
 
 /// A SEP-2631 digest. Only SHA-256 is accepted; the value is base64url without padding.
@@ -437,10 +453,7 @@ impl FilePlane {
         // defeated the point.
         let upload_id = random_token();
         let staged_id = random_token();
-        let media_type = params
-            .mime_type
-            .clone()
-            .unwrap_or_else(|| "application/octet-stream".into());
+        let media_type = media_type(params.mime_type.as_deref())?;
 
         // Both paths are built from minted identifiers, never from anything a caller
         // supplied. The ingest route looks an identifier up in this map and uses the

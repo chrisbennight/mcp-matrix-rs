@@ -133,7 +133,7 @@ pub struct Engine {
     /// decoder; the address-space ceiling has to track the host FFmpeg runs on.
     pub media_limits: matrix_media::Limits,
     /// Memory for resident assets; the oldest make room for a new one.
-    asset_memory_bytes: u64,
+    pub(crate) asset_memory_bytes: u64,
     wled: WledClient,
     ddp_target: SocketAddr,
     feedback: FpsFeedback,
@@ -154,6 +154,8 @@ pub struct Engine {
     /// subprocess competing with the playout pump for CPU. One decode per CPU this
     /// process may use; further submissions wait.
     decodes: tokio::sync::Semaphore,
+    /// The asset memory setting again, in KiB, for the bodies of running requests.
+    requests: tokio::sync::Semaphore,
 }
 
 /// A random-enough per-process token without a dependency: `RandomState` is seeded from
@@ -205,6 +207,7 @@ impl Engine {
             decodes: tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(1, usize::from),
             ),
+            requests: tokio::sync::Semaphore::new((asset_memory_bytes / 1024) as usize),
         })
     }
 
@@ -222,6 +225,16 @@ impl Engine {
             .acquire()
             .await
             .expect("the decode semaphore is never closed")
+    }
+
+    /// Hold memory for a request body, waiting until it is free. `None` when the body
+    /// alone is larger than the setting.
+    pub async fn reserve_request(&self, bytes: u64) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        if bytes > self.asset_memory_bytes {
+            return None;
+        }
+        let kib = u32::try_from(bytes / 1024).ok()?;
+        self.requests.acquire_many(kib).await.ok()
     }
 
     fn mint(&self, prefix: &str) -> String {
@@ -553,6 +566,21 @@ mod tests {
         assert!(engine.asset(&oldest).await.is_none());
         assert!(engine.asset(&newest).await.is_some());
         assert_eq!(engine.asset_count().await, 7, "only the oldest made room");
+    }
+
+    #[tokio::test]
+    async fn request_bodies_wait_for_memory_and_only_an_oversized_one_is_refused() {
+        let engine = engine();
+        let all = engine.reserve_request(DEFAULT_ASSET_MEMORY_BYTES).await;
+        assert!(all.is_some());
+        let waiting = engine.reserve_request(1024);
+        tokio::pin!(waiting);
+        let early = tokio::time::timeout(Duration::from_millis(20), &mut waiting).await;
+        assert!(early.is_err(), "no memory is free yet");
+        drop(all);
+        assert!(waiting.await.is_some());
+        let oversized = engine.reserve_request(DEFAULT_ASSET_MEMORY_BYTES + 1).await;
+        assert!(oversized.is_none());
     }
 
     #[tokio::test]

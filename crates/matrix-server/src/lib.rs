@@ -12,11 +12,45 @@ pub mod tools;
 pub use state::{Engine, EngineError};
 pub use tools::{FileValue, ToolError};
 
+use axum::extract::{Request, State};
+use axum::http::{Method, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use mcp::{MatrixHandler, MediaBinaries};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use std::sync::Arc;
+
+/// Reserve memory for a request body before it is read, until the call has its answer.
+async fn reserve_memory(
+    State(engine): State<Arc<Engine>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let length = request.headers().get(header::CONTENT_LENGTH);
+    let bytes = match length.and_then(|value| value.to_str().ok()?.parse().ok()) {
+        Some(bytes) => bytes,
+        None if request.method() == Method::POST => {
+            (max_request_bytes(&engine) as u64).min(engine.asset_memory_bytes)
+        }
+        None => 0,
+    };
+    let Some(_reserved) = engine.reserve_request(bytes).await else {
+        let reason = format!("a {bytes}-byte request is larger than MATRIX_ASSET_MEMORY_MB");
+        return (StatusCode::PAYLOAD_TOO_LARGE, reason).into_response();
+    };
+    next.run(request).await
+}
+
+/// Room for the largest source as base64, and the rest of the request.
+fn max_request_bytes(engine: &Engine) -> usize {
+    usize::try_from(engine.media_limits.max_source_bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(4)
+        / 3
+        + 1024 * 1024
+}
 
 /// The HTTP application: `/healthz` and the MCP transport at `/mcp`.
 ///
@@ -46,25 +80,21 @@ pub fn router(
                 .with_legacy_session_mode(false)
                 .with_json_response(true)
                 .with_allowed_hosts(allowed_hosts.clone())
-                // Room for the largest source as base64, and the rest of the request.
-                .with_max_request_body_bytes(
-                    usize::try_from(engine.media_limits.max_source_bytes)
-                        .unwrap_or(usize::MAX)
-                        .saturating_mul(4)
-                        / 3
-                        + 1024 * 1024,
-                ),
+                .with_max_request_body_bytes(max_request_bytes(&engine)),
         )
     };
 
+    let reserve = axum::middleware::from_fn_with_state(engine.clone(), reserve_memory);
     let mut app = axum::Router::new()
-        .route("/healthz", axum::routing::get(|| async { "ok" }))
         .route_service("/mcp", service_for(None))
-        .route_service("/mcp/", service_for(None));
+        .route_service("/mcp/", service_for(None))
+        .layer(reserve.clone())
+        .route("/healthz", axum::routing::get(|| async { "ok" }));
     if let Some(storage) = storage {
         app = app.merge(
             axum::Router::new()
                 .route_service("/mcp/agw", service_for(Some(storage.clone())))
+                .layer(reserve)
                 .layer(axum::middleware::from_fn_with_state(
                     storage,
                     identity::authenticate,

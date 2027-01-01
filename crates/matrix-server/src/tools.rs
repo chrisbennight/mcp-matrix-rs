@@ -266,14 +266,11 @@ pub fn resolve_inline(value: &FileValue) -> Result<ResolvedSource, ToolError> {
     }
 
     let declared = meta.trim_end_matches(";base64");
-    let media_type = if declared.is_empty() {
-        value
-            .mime_type
-            .clone()
-            .unwrap_or_else(|| "application/octet-stream".into())
+    let media_type = crate::files::media_type(if declared.is_empty() {
+        value.mime_type.as_deref()
     } else {
-        declared.to_string()
-    };
+        Some(declared)
+    })?;
 
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(payload)
