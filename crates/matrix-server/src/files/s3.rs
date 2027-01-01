@@ -44,26 +44,37 @@ impl Storage {
             return Ok(None);
         };
         let endpoint = validate_public_origin(endpoint.to_str().unwrap_or_default())
-            .map_err(|_| anyhow!("invalid S3 origin"))?;
+            .map_err(|e| anyhow!("MATRIX_S3_ENDPOINT {e}"))?;
         ensure!(endpoint.starts_with("https://"), "S3 requires HTTPS");
-        let bearer = std::env::var("MATRIX_AGW_BEARER")?;
-        let bucket = std::env::var("MATRIX_S3_BUCKET")?;
-        let region = std::env::var("MATRIX_S3_REGION")?;
+        let setting = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| anyhow!("MATRIX_S3_ENDPOINT also needs {name}"))
+        };
+        let bearer = setting("MATRIX_AGW_BEARER")?;
+        let bucket = setting("MATRIX_S3_BUCKET")?;
+        let region = setting("MATRIX_S3_REGION")?;
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Credentials {
             access_key_id: String,
             secret_access_key: String,
         }
-        let keys: Credentials = serde_json::from_str(&std::env::var("MATRIX_S3_CREDENTIALS_JSON")?)
-            .map_err(|_| anyhow!("invalid S3 credential envelope"))?;
+        let keys: Credentials = serde_json::from_str(&setting("MATRIX_S3_CREDENTIALS_JSON")?)
+            // The parser's own message can quote the value, which is a credential.
+            .map_err(|e| {
+                anyhow!(
+                    "MATRIX_S3_CREDENTIALS_JSON is not an object with accessKeyId and \
+                     secretAccessKey: {:?} error at line {}, column {}",
+                    e.classify(),
+                    e.line(),
+                    e.column()
+                )
+            })?;
         ensure!(
-            !bearer.trim().is_empty()
-                && !bucket.is_empty()
-                && !region.is_empty()
-                && !keys.access_key_id.is_empty()
-                && !keys.secret_access_key.is_empty(),
-            "incomplete S3 configuration"
+            !keys.access_key_id.is_empty() && !keys.secret_access_key.is_empty(),
+            "MATRIX_S3_CREDENTIALS_JSON has an empty accessKeyId or secretAccessKey"
         );
         let client = AmazonS3Builder::new()
             .with_endpoint(endpoint)
@@ -73,7 +84,7 @@ impl Storage {
             .with_secret_access_key(keys.secret_access_key)
             .with_virtual_hosted_style_request(false)
             .build()
-            .map_err(|_| anyhow!("invalid S3 configuration"))?;
+            .map_err(|e| anyhow!("invalid S3 configuration: {e}"))?;
         let auth = CallerAuth::new(bearer, SignedTokenSettings::from_env()?).await?;
         Ok(Some(Self::new(client, bucket, auth)))
     }
@@ -98,12 +109,12 @@ impl Storage {
                 .iter()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         {
-            return Err(FileError::DigestMismatch);
+            return Err(FileError::BadDigest);
         }
         let mut digest = [0u8; 32];
         for (index, byte) in digest.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&upload.sha256[index * 2..index * 2 + 2], 16)
-                .map_err(|_| FileError::DigestMismatch)?;
+                .map_err(|_| FileError::BadDigest)?;
         }
         let params = AuthorizeUploadParams {
             size: Some(upload.size),
@@ -133,15 +144,16 @@ impl Storage {
     ) -> Result<(String, String, Duration), FileError> {
         let (id, _) = plane.reserve(params, authority)?;
         let key = format!("in/{id}");
-        let ttl = plane.config.ttl.min(Duration::from_secs(600));
+        // S3 signs a URL for at most seven days.
+        let ttl = plane.config.ttl.min(Duration::from_secs(7 * 24 * 60 * 60));
         let url = self
             .client
             .signed_url(Method::PUT, &Key::from(key.clone()), ttl)
             .await
-            .map_err(|_| {
+            .map_err(|e| {
                 // No grant was issued. Retire the unused ticket unless it already expired.
                 drop(plane.claim(&id, authority));
-                FileError::Staging("could not sign S3 upload".into())
+                FileError::Staging(format!("could not sign the S3 upload: {e}"))
             })?;
         Ok((id, url.into(), ttl))
     }
@@ -165,21 +177,26 @@ impl Storage {
         authority: Authority,
     ) -> Result<String, FileError> {
         // A claim checks owner and expiry and consumes the ticket before any I/O.
-        let (ticket, _slot) = plane
-            .claim(id, authority)
-            .map_err(|_| FileError::UnknownTicket)?;
+        let (ticket, _slot) = plane.claim(id, authority)?;
         tokio::time::timeout(plane.config.ttl, async {
             let object = self
                 .client
                 .get(&Key::from(format!("in/{id}")))
                 .await
-                .map_err(|_| FileError::Staging("could not read S3 upload".into()))?;
+                .map_err(|e| {
+                    FileError::Staging(format!(
+                        "could not read the S3 upload: {:#}",
+                        anyhow::Error::from(e)
+                    ))
+                })?;
             use futures_util::TryStreamExt;
-            let chunks = object.into_stream().map_err(|_| "S3 stream interrupted");
+            let chunks = object
+                .into_stream()
+                .map_err(|e| format!("{:#}", anyhow::Error::from(e)));
             plane.stream_into(&ticket, chunks).await
         })
         .await
-        .map_err(|_| FileError::Expired)??;
+        .map_err(|_| plane.stalled())??;
         Ok(format!("{STAGED_PREFIX}{}", ticket.staged_id))
     }
 }
@@ -221,8 +238,9 @@ impl Storage {
         request: rmcp::model::CallToolRequestParams,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         use rmcp::model::{CallToolResult, InputRequiredResult, MetaObject};
-        let invalid =
-            || rmcp::ErrorData::invalid_params("Invalid upload arguments or retry state", None);
+        let invalid = |reason: String| {
+            rmcp::ErrorData::invalid_params(format!("Invalid upload: {reason}"), None)
+        };
         let mut args = Value::Object(request.arguments.unwrap_or_default());
         // JSON Schema treats an integral decimal and the equivalent integer alike.
         if let Some(size) = args.pointer_mut("/file/size")
@@ -234,18 +252,21 @@ impl Storage {
             *size = json!(n as u64);
         }
         let file = serde_json::from_value::<UploadArgs>(args)
-            .map_err(|_| invalid())?
+            .map_err(|e| invalid(e.to_string()))?
             .file;
         if file.size == 0
             || !(1..=128).contains(&file.id.chars().count())
             || file.digest.algorithm != "sha-256"
         {
-            return Err(invalid());
+            return Err(invalid(
+                "file needs a size above 0, an id of 1 to 128 characters and a sha-256 digest"
+                    .into(),
+            ));
         }
         // Only this tool can claim a draft ticket. Typed serialization fixes member order.
         let authority = Authority::Draft {
             owner: caller.0,
-            arguments: sha256(&serde_json::to_vec(&file).map_err(|_| invalid())?),
+            arguments: sha256(&serde_json::to_vec(&file).map_err(|e| invalid(e.to_string()))?),
         };
         if let Some(id) = request.request_state {
             return match self.confirm(plane, &id, authority).await {
@@ -253,9 +274,13 @@ impl Storage {
                     json!({"file":{"uri":uri,"mimeType":file.mime_type,"size":file.size}}),
                 )
                 .into()),
-                Err(FileError::UnknownTicket) => Err(invalid()),
+                Err(
+                    error @ (FileError::UnknownTicket
+                    | FileError::BadCredential
+                    | FileError::Expired),
+                ) => Err(invalid(format!("requestState: {error}"))),
                 Err(error) => Ok(CallToolResult::error(vec![rmcp::model::ContentBlock::text(
-                    error.public_code(),
+                    format!("{}: {error}", error.code()),
                 )])
                 .into()),
             };
@@ -273,7 +298,7 @@ impl Storage {
         let (id, url, ttl) = self
             .issue(plane, &params, authority)
             .await
-            .map_err(|e| rmcp::ErrorData::invalid_params(e.public_code(), None))?;
+            .map_err(|e| invalid(format!("{}: {e}", e.code())))?;
         let expiry = chrono::DateTime::<chrono::Utc>::from(started + ttl);
         let mut meta = MetaObject::new();
         let target = json!({

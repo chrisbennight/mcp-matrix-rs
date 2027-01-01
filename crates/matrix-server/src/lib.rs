@@ -32,6 +32,9 @@ pub fn router(
     files: Option<Arc<files::FilePlane>>,
     storage: Option<Arc<files::s3::Storage>>,
 ) -> axum::Router {
+    // The transport's own request limit leaves no room for a larger inline setting.
+    let mut transport = StreamableHttpServerConfig::default();
+    transport.max_request_body_bytes += engine.limits.max_inline_bytes as usize / 3 * 4;
     let service_for = |storage: Option<Arc<files::s3::Storage>>| {
         let mut handler =
             MatrixHandler::new(engine.clone(), binaries.clone()).with_files(files.clone());
@@ -42,7 +45,8 @@ pub fn router(
             // Stateless for every protocol version, not only for clients negotiating
             // 2026-07-28: this server keeps nothing per connection, so a session would be a
             // fiction the transport had to maintain.
-            StreamableHttpServerConfig::default()
+            transport
+                .clone()
                 .with_legacy_session_mode(false)
                 .with_json_response(true)
                 .with_allowed_hosts(allowed_hosts.clone()),

@@ -12,13 +12,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
-/// Largest inline payload accepted in a tool argument.
-///
-/// A 64x64 PNG at native resolution is a few kilobytes and reasonable to inline. Media
-/// needing a downscale is by definition larger than this and belongs on a transfer path
-/// rather than in a JSON argument, so the bound is deliberately low.
-pub const MAX_INLINE_BYTES: usize = 16 * 1024;
-
 #[derive(Debug, Error)]
 pub enum ToolError {
     #[error(transparent)]
@@ -36,6 +29,9 @@ pub enum ToolError {
     #[error("could not decode the inline payload: {0}")]
     InlineMalformed(String),
 
+    #[error("transfer rejected: {0}")]
+    File(#[from] crate::files::FileError),
+
     #[error("text rejected: {0}")]
     Text(#[from] matrix_text::TextError),
 
@@ -51,6 +47,7 @@ impl ToolError {
             Self::UnsupportedSource(_) => "matrix_unsupported_source",
             Self::InlineTooLarge { .. } => "matrix_inline_too_large",
             Self::InlineMalformed(_) => "matrix_inline_malformed",
+            Self::File(inner) => inner.code(),
             Self::Text(inner) => inner.code(),
             Self::Layout(inner) => inner.code(),
         }
@@ -233,29 +230,26 @@ impl ResolvedSource {
 /// Everything else is refused rather than dereferenced: the caller chose that
 /// destination, and following it would make this server their user agent. No code path
 /// here opens a network connection or a caller-named path, whether or not the transfer
-/// plane is configured — a reference the plane did not mint is not a reference, and gets
-/// the same refusal as any other scheme. That also means an unrecognised staged-looking
-/// URI is indistinguishable from a nonsense one, so nothing here reveals which
-/// identifiers exist.
+/// plane is configured.
 pub async fn resolve_source(
     value: &FileValue,
     plane: Option<&Arc<crate::files::FilePlane>>,
     subject: Option<crate::files::s3::Subject>,
+    max_inline_bytes: u32,
 ) -> Result<ResolvedSource, ToolError> {
-    if !value.uri.starts_with("data:")
+    if value.uri.starts_with(crate::files::STAGED_PREFIX)
         && let Some(plane) = plane
-        && let Some(staged) = plane.take_for(&value.uri, subject).await
     {
-        return Ok(ResolvedSource::Staged(staged));
+        return Ok(ResolvedSource::Staged(plane.take_for(&value.uri, subject)?));
     }
-    resolve_inline(value)
+    resolve_inline(value, max_inline_bytes)
 }
 
 /// Turn an inline reference into bytes.
 ///
 /// Only `data:` URIs resolve here; anything else gets the refusal [`resolve_source`]
 /// describes.
-pub fn resolve_inline(value: &FileValue) -> Result<ResolvedSource, ToolError> {
+pub fn resolve_inline(value: &FileValue, max_bytes: u32) -> Result<ResolvedSource, ToolError> {
     let rest = value.uri.strip_prefix("data:").ok_or_else(|| {
         ToolError::UnsupportedSource(format!(
             "only data: URIs are resolved here, got {:?}",
@@ -285,10 +279,11 @@ pub fn resolve_inline(value: &FileValue) -> Result<ResolvedSource, ToolError> {
 
     // Checked against the encoded length first, so an oversized payload never gets a
     // decode buffer allocated for it.
-    if payload.len() > MAX_INLINE_BYTES * 4 / 3 + 4 {
+    let limit = max_bytes as usize;
+    if payload.len() > limit.div_ceil(3) * 4 {
         return Err(ToolError::InlineTooLarge {
             actual: payload.len() * 3 / 4,
-            limit: MAX_INLINE_BYTES,
+            limit,
         });
     }
 
@@ -296,10 +291,10 @@ pub fn resolve_inline(value: &FileValue) -> Result<ResolvedSource, ToolError> {
         .decode(payload)
         .map_err(|e| ToolError::InlineMalformed(e.to_string()))?;
 
-    if bytes.len() > MAX_INLINE_BYTES {
+    if bytes.len() > limit {
         return Err(ToolError::InlineTooLarge {
             actual: bytes.len(),
-            limit: MAX_INLINE_BYTES,
+            limit,
         });
     }
 
@@ -380,7 +375,7 @@ pub async fn submit_asset(
 ) -> Result<AssetReport, ToolError> {
     // Held across the decode: a staged source owns its file, and dropping it is what
     // removes the bytes. The asset that results says nothing about where they came from.
-    let source = resolve_source(value, plane, subject).await?;
+    let source = resolve_source(value, plane, subject, engine.limits.max_inline_bytes).await?;
 
     let params = NormalizeParams {
         canvas: engine.canvas,
@@ -507,6 +502,7 @@ pub async fn show_text(
         engine.target_rate,
         style,
         text_frame_budget(engine),
+        engine.limits.text(),
     )?;
     hold_text_asset(engine, sequence, text.len() as u64, play_now).await
 }
@@ -532,7 +528,8 @@ pub struct RectParam {
 pub struct RegionStyleParam {
     /// Integer glyph magnification, 1 to 4. Defaults to 2.
     #[serde(default = "default_region_scale")]
-    #[schemars(range(min = 1, max = 4))]
+    /// At most the server's setting, 4 by default.
+    #[schemars(range(min = 1))]
     pub scale: u8,
     /// Text color as `#rrggbb`. Defaults to white.
     #[serde(default = "default_region_foreground")]
@@ -722,7 +719,7 @@ impl<'de> Deserialize<'de> for BehaviorParam {
 #[serde(deny_unknown_fields)]
 pub struct RegionParam {
     pub rect: RectParam,
-    /// Up to 100 characters; anything the font cannot draw becomes a visible `?`.
+    /// Up to the server's setting, 100 characters by default; anything the font cannot draw becomes a visible `?`.
     pub text: String,
     #[serde(default)]
     pub style: RegionStyleParam,
@@ -821,10 +818,11 @@ pub async fn show_text_layout(
     if regions.is_empty() {
         return Err(matrix_text::layout::LayoutError::NoRegions.into());
     }
-    if regions.len() > matrix_text::layout::MAX_REGIONS {
+    let limit = usize::from(engine.limits.max_text_regions);
+    if regions.len() > limit {
         return Err(matrix_text::layout::LayoutError::TooManyRegions {
             actual: regions.len(),
-            limit: matrix_text::layout::MAX_REGIONS,
+            limit,
         }
         .into());
     }
@@ -839,6 +837,7 @@ pub async fn show_text_layout(
         engine.canvas,
         engine.target_rate,
         text_frame_budget(engine),
+        engine.limits.text(),
     )?;
     hold_text_asset(engine, sequence, source_bytes, play_now).await
 }
@@ -883,6 +882,8 @@ pub const DEVICE_CACHE_TTL: Duration = Duration::from_secs(300);
 mod tests {
     use super::*;
 
+    const MAX_INLINE: u32 = 16 * 1024;
+
     fn inline(payload: &str, meta: &str) -> FileValue {
         FileValue {
             uri: format!("data:{meta},{payload}"),
@@ -910,7 +911,7 @@ mod tests {
 
         assert_eq!(from_string.uri, from_object.uri);
         let resolved = |value: &FileValue| {
-            let source = resolve_inline(value).expect("resolves");
+            let source = resolve_inline(value, MAX_INLINE).expect("resolves");
             (
                 source.inline_bytes().to_vec(),
                 source.media_type().to_string(),
@@ -939,7 +940,9 @@ mod tests {
         ] {
             let parsed: FileValue = serde_json::from_value(value.clone()).expect("parses");
             assert_eq!(
-                resolve_inline(&parsed).expect_err("must not fetch").code(),
+                resolve_inline(&parsed, MAX_INLINE)
+                    .expect_err("must not fetch")
+                    .code(),
                 "matrix_unsupported_source",
                 "{value} must be refused"
             );
@@ -1013,7 +1016,7 @@ mod tests {
     #[test]
     fn a_base64_data_uri_resolves_to_its_bytes() {
         let value = inline(&b64(b"hello"), "image/png;base64");
-        let resolved = resolve_inline(&value).expect("resolves");
+        let resolved = resolve_inline(&value, MAX_INLINE).expect("resolves");
         assert_eq!(resolved.inline_bytes(), b"hello");
         assert_eq!(resolved.media_type(), "image/png");
     }
@@ -1023,7 +1026,9 @@ mod tests {
         let mut value = inline(&b64(b"x"), ";base64");
         value.mime_type = Some("image/gif".into());
         assert_eq!(
-            resolve_inline(&value).expect("resolves").media_type(),
+            resolve_inline(&value, MAX_INLINE)
+                .expect("resolves")
+                .media_type(),
             "image/gif"
         );
     }
@@ -1038,7 +1043,7 @@ mod tests {
             mime_type: None,
             size: None,
         };
-        let err = resolve_inline(&value).expect_err("must not fetch");
+        let err = resolve_inline(&value, MAX_INLINE).expect_err("must not fetch");
         assert_eq!(err.code(), "matrix_unsupported_source");
     }
 
@@ -1051,31 +1056,35 @@ mod tests {
             size: None,
         };
         assert_eq!(
-            resolve_inline(&value).expect_err("must not read").code(),
+            resolve_inline(&value, MAX_INLINE)
+                .expect_err("must not read")
+                .code(),
             "matrix_unsupported_source"
         );
     }
 
     #[test]
     fn an_oversized_inline_payload_is_refused_before_decoding() {
-        let payload = "A".repeat(MAX_INLINE_BYTES * 2);
+        let payload = "A".repeat(MAX_INLINE as usize * 2);
         let value = inline(&payload, "application/octet-stream;base64");
-        let err = resolve_inline(&value).expect_err("over the inline cap");
+        let err = resolve_inline(&value, MAX_INLINE).expect_err("over the inline cap");
         assert_eq!(err.code(), "matrix_inline_too_large");
     }
 
     #[test]
     fn a_payload_at_the_inline_cap_is_accepted() {
-        let value = inline(&b64(&vec![0u8; MAX_INLINE_BYTES]), "image/png;base64");
-        let resolved = resolve_inline(&value).expect("at the cap");
-        assert_eq!(resolved.inline_bytes().len(), MAX_INLINE_BYTES);
+        let value = inline(&b64(&vec![0u8; MAX_INLINE as usize]), "image/png;base64");
+        let resolved = resolve_inline(&value, MAX_INLINE).expect("at the cap");
+        assert_eq!(resolved.inline_bytes().len(), MAX_INLINE as usize);
     }
 
     #[test]
     fn a_non_base64_data_uri_is_refused() {
         let value = inline("plain", "text/plain");
         assert_eq!(
-            resolve_inline(&value).expect_err("not base64").code(),
+            resolve_inline(&value, MAX_INLINE)
+                .expect_err("not base64")
+                .code(),
             "matrix_inline_malformed"
         );
     }
@@ -1084,7 +1093,9 @@ mod tests {
     fn malformed_base64_is_reported_rather_than_panicking() {
         let value = inline("!!!not base64!!!", "image/png;base64");
         assert_eq!(
-            resolve_inline(&value).expect_err("bad payload").code(),
+            resolve_inline(&value, MAX_INLINE)
+                .expect_err("bad payload")
+                .code(),
             "matrix_inline_malformed"
         );
     }
@@ -1098,7 +1109,9 @@ mod tests {
             size: None,
         };
         assert_eq!(
-            resolve_inline(&value).expect_err("no payload").code(),
+            resolve_inline(&value, MAX_INLINE)
+                .expect_err("no payload")
+                .code(),
             "matrix_inline_malformed"
         );
     }
@@ -1279,31 +1292,23 @@ mod tests {
 
     #[test]
     fn the_published_schema_bounds_track_the_engine_limits() {
-        // The wire schema restates engine limits as machine-readable bounds; pinning
-        // them to the constants means a raised cap cannot leave the published schema
-        // advertising the old number to every client.
         let layout_params =
             serde_json::to_value(schemars::schema_for!(crate::mcp::ShowTextLayoutParams))
                 .expect("schema serializes");
-        assert_eq!(
-            layout_params["properties"]["regions"]["maxItems"],
-            serde_json::json!(matrix_text::layout::MAX_REGIONS),
-            "the regions bound tracks MAX_REGIONS"
-        );
+        // The operator sets the upper bounds, so a fixed schema must not name them.
+        assert!(layout_params["properties"]["regions"]["maxItems"].is_null());
         assert_eq!(
             layout_params["properties"]["regions"]["minItems"],
             serde_json::json!(1)
         );
 
-        // The scale range mirrors the rasterizer's validated 1..=4; matrix-text's
-        // own tests pin the refusal at both ends of the same range.
         let style = serde_json::to_value(schemars::schema_for!(RegionStyleParam))
             .expect("schema serializes");
         assert_eq!(
             style["properties"]["scale"]["minimum"],
             serde_json::json!(1)
         );
-        assert_eq!(
+        assert_ne!(
             style["properties"]["scale"]["maximum"],
             serde_json::json!(4)
         );

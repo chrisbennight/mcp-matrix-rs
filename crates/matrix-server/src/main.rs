@@ -9,9 +9,11 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use matrix_frame::{Canvas, Rate};
 use matrix_server::mcp::MediaBinaries;
-use matrix_server::state::{Engine, run_device_poller};
+use matrix_server::state::{Engine, ServerLimits, run_device_poller};
 use std::net::SocketAddr;
 use std::time::Duration;
+
+const MIB: u64 = 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -48,6 +50,33 @@ struct Args {
     #[arg(long, env = "MATRIX_DEVICE_TIMEOUT_MS", default_value_t = 3000)]
     device_timeout_ms: u64,
 
+    /// Largest accepted media source, in MiB.
+    #[arg(long, env = "MATRIX_MAX_SOURCE_MB", default_value_t = matrix_media::Limits::default().max_source_bytes / MIB)]
+    max_source_mb: u64,
+
+    /// Longest accepted media source, in seconds.
+    #[arg(long, env = "MATRIX_MAX_DURATION_SECS", default_value_t = matrix_media::Limits::default().max_duration.as_secs())]
+    max_duration_secs: u64,
+
+    /// Largest accepted width or height of a media source, in pixels.
+    #[arg(long, env = "MATRIX_MAX_SOURCE_DIMENSION", default_value_t = matrix_media::Limits::default().max_source_dimension)]
+    max_source_dimension: u32,
+
+    /// Most frames in one asset.
+    #[arg(long, env = "MATRIX_MAX_FRAMES", default_value_t = matrix_media::Limits::default().max_frames)]
+    max_frames: u64,
+
+    /// Memory one decode may use for its frames, in MiB. An asset keeps at most half.
+    #[arg(long, env = "MATRIX_MAX_DECODE_MEMORY_MB", default_value_t = matrix_media::Limits::default().max_normalized_bytes / MIB)]
+    max_decode_memory_mb: u64,
+
+    /// Time one decode may take, in seconds.
+    #[arg(long, env = "MATRIX_DECODE_TIMEOUT_SECS", default_value_t = matrix_media::Limits::default().decode_timeout.as_secs())]
+    decode_timeout_secs: u64,
+
+    #[command(flatten)]
+    limits: ServerLimits,
+
     /// Address-space ceiling, in MiB, imposed on each decoder subprocess. Enforced on
     /// Linux only; accepted but inert elsewhere, where the deadline and output ceilings
     /// still apply.
@@ -59,7 +88,7 @@ struct Args {
     #[arg(
         long,
         env = "MATRIX_DECODER_ADDRESS_SPACE_MB",
-        default_value_t = matrix_media::Limits::default().decoder_address_space_bytes / (1024 * 1024)
+        default_value_t = matrix_media::Limits::default().decoder_address_space_bytes / MIB
     )]
     decoder_address_space_mb: u64,
 
@@ -121,24 +150,21 @@ struct Args {
     stdio: bool,
 }
 
-/// Resolve the decode bounds from the operator's configuration.
-///
-/// Only the address-space ceiling is configurable: it is the one bound that depends on
-/// the host FFmpeg runs on rather than on the canvas or the media.
+/// The decode bounds from the operator's settings.
 fn media_limits(args: &Args) -> Result<matrix_media::Limits> {
-    let decoder_address_space_bytes = args
-        .decoder_address_space_mb
-        .checked_mul(1024 * 1024)
-        .with_context(|| {
-            format!(
-                "decoder address space {} MiB overflows",
-                args.decoder_address_space_mb
-            )
-        })?;
-
+    let mib = |value: u64| {
+        value
+            .checked_mul(MIB)
+            .with_context(|| format!("{value} MiB overflows"))
+    };
     Ok(matrix_media::Limits {
-        decoder_address_space_bytes,
-        ..matrix_media::Limits::default()
+        max_source_bytes: mib(args.max_source_mb)?,
+        max_duration: Duration::from_secs(args.max_duration_secs),
+        max_source_dimension: args.max_source_dimension,
+        max_frames: args.max_frames,
+        decode_timeout: Duration::from_secs(args.decode_timeout_secs),
+        max_normalized_bytes: mib(args.max_decode_memory_mb)?,
+        decoder_address_space_bytes: mib(args.decoder_address_space_mb)?,
     })
 }
 
@@ -183,7 +209,14 @@ async fn main() -> Result<()> {
     )
     .context("WLED base URL")?;
 
-    let engine = Engine::with_media_limits(canvas, rate, wled, args.ddp_addr, media_limits(&args)?);
+    let engine = Engine::with_limits(
+        canvas,
+        rate,
+        wled,
+        args.ddp_addr,
+        media_limits(&args)?,
+        args.limits.clone(),
+    );
 
     // Without this the reported framerate never changes and rate adaptation has nothing
     // to adapt to. It is part of the running server, not a diagnostic.
@@ -219,7 +252,7 @@ async fn main() -> Result<()> {
                 max_staged: args.file_max_staged,
                 // The decoder's own ceiling, so an over-size transfer is refused when it
                 // is authorized rather than after it has been moved.
-                max_source_bytes: matrix_media::Limits::default().max_source_bytes,
+                max_source_bytes: engine.media_limits.max_source_bytes,
             })
             .await
             .context("preparing the transfer staging directory")?;
@@ -321,15 +354,36 @@ mod tests {
         Args::try_parse_from(argv).expect("args parse")
     }
 
-    /// An operator raising the ceiling for a wide host has to actually reach the
-    /// decoder. Read as MiB and applied as bytes, so a unit slip is a 1,048,576-fold
-    /// error rather than a near miss.
+    /// Every setting has to reach the limit it names, in the right unit.
     #[test]
-    fn decoder_address_space_is_configured_in_mebibytes() {
-        let limits = media_limits(&args_with(&["--decoder-address-space-mb", "6144"]))
-            .expect("limits resolve");
-
-        assert_eq!(limits.decoder_address_space_bytes, 6144 * 1024 * 1024);
+    fn limits_come_from_the_settings() {
+        assert_eq!(
+            media_limits(&args_with(&[])).expect("defaults"),
+            matrix_media::Limits::default()
+        );
+        let args = args_with(&[
+            "--max-source-mb=1",
+            "--max-duration-secs=2",
+            "--max-source-dimension=3",
+            "--max-frames=4",
+            "--max-decode-memory-mb=5",
+            "--decode-timeout-secs=6",
+            "--decoder-address-space-mb=6144",
+            "--max-assets=7",
+        ]);
+        assert_eq!(
+            media_limits(&args).expect("limits resolve"),
+            matrix_media::Limits {
+                max_source_bytes: 1024 * 1024,
+                max_duration: Duration::from_secs(2),
+                max_source_dimension: 3,
+                max_frames: 4,
+                max_normalized_bytes: 5 * 1024 * 1024,
+                decode_timeout: Duration::from_secs(6),
+                decoder_address_space_bytes: 6144 * 1024 * 1024,
+            }
+        );
+        assert_eq!(args.limits.max_assets.get(), 7);
     }
 
     /// The ceiling has to clear FFmpeg's own startup reservation, not just the frames

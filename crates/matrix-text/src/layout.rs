@@ -16,15 +16,9 @@
 //! lengths and phases drift against each other, which is what makes a composition
 //! read as independently looping even though it is one bounded sequence.
 
-use crate::{Clip, GLYPH_PX, TextError, TextStyle, draw_glyph_run, validated_glyphs};
+use crate::{Clip, GLYPH_PX, TextError, TextLimits, TextStyle, draw_glyph_run, validated_glyphs};
 use matrix_frame::{Canvas, Frame, FrameError, FrameSequence, Rate, Rgb};
 use thiserror::Error;
-
-/// Most regions one layout may hold.
-///
-/// Bounds validation work (overlap is a pairwise check) and keeps a layout legible on
-/// a panel: even a large multi-panel canvas has no room for more distinct text areas.
-pub const MAX_REGIONS: usize = 16;
 
 /// A region's bounds on the canvas, in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,20 +243,22 @@ pub fn render_layout(
     canvas: Canvas,
     rate: Rate,
     frame_budget: u64,
+    limits: TextLimits,
 ) -> Result<FrameSequence, LayoutError> {
     if regions.is_empty() {
         return Err(LayoutError::NoRegions);
     }
-    if regions.len() > MAX_REGIONS {
+    let limit = usize::from(limits.regions);
+    if regions.len() > limit {
         return Err(LayoutError::TooManyRegions {
             actual: regions.len(),
-            limit: MAX_REGIONS,
+            limit,
         });
     }
 
     let mut prepared = Vec::with_capacity(regions.len());
     for (index, region) in regions.iter().enumerate() {
-        prepared.push(prepare_region(index, region, canvas, rate)?);
+        prepared.push(prepare_region(index, region, canvas, rate, limits)?);
     }
 
     // Overlap is checked over the raw rectangles after each region is individually
@@ -403,6 +399,7 @@ fn prepare_region(
     region: &RegionSpec,
     canvas: Canvas,
     rate: Rate,
+    limits: TextLimits,
 ) -> Result<Prepared, LayoutError> {
     let rect = region.rect;
     if rect.width == 0 || rect.height == 0 {
@@ -414,11 +411,12 @@ fn prepare_region(
         return Err(LayoutError::RectOutOfBounds { region: index });
     }
 
-    let glyphs =
-        validated_glyphs(&region.text, region.style.scale).map_err(|source| LayoutError::Text {
+    let glyphs = validated_glyphs(&region.text, region.style.scale, limits).map_err(|source| {
+        LayoutError::Text {
             region: index,
             source,
-        })?;
+        }
+    })?;
     let scale = i64::from(region.style.scale);
     let cell = GLYPH_PX as i64 * scale;
     let text_width = glyphs.len() as i64 * cell;
@@ -567,7 +565,6 @@ fn fill_rect(frame: &mut Frame, rect: Rect, color: Rgb) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MAX_TEXT_CHARS;
 
     fn canvas() -> Canvas {
         Canvas::new(64, 64).expect("valid")
@@ -644,7 +641,8 @@ mod tests {
             fixed(rect(0, 0, 64, 16), "HI"),
             fixed(rect(0, 20, 64, 16), "YO"),
         ];
-        let sequence = render_layout(&regions, canvas(), rate(), 1_500).expect("renders");
+        let sequence = render_layout(&regions, canvas(), rate(), 1_500, TextLimits::default())
+            .expect("renders");
         assert_eq!(
             sequence.len(),
             1,
@@ -666,7 +664,8 @@ mod tests {
                 behavior: RegionBehavior::Fixed { align },
                 ..fixed(rect(0, 0, 64, 16), "HI")
             };
-            let sequence = render_layout(&[region], canvas(), rate(), 1_500).expect("renders");
+            let sequence = render_layout(&[region], canvas(), rate(), 1_500, TextLimits::default())
+                .expect("renders");
             let points = lit(sequence.get(0).expect("frame"));
             assert!(!points.is_empty());
             assert!(
@@ -684,7 +683,8 @@ mod tests {
             ScrollPath::LeftToRight,
             ScrollDirection::Normal,
         );
-        let sequence = render_layout(&[region], canvas(), rate(), 1_500).expect("renders");
+        let sequence = render_layout(&[region], canvas(), rate(), 1_500, TextLimits::default())
+            .expect("renders");
         // travel = 64 + 88 = 152 px at 1 px/frame, plus the parked final frame.
         assert_eq!(sequence.len(), 153);
 
@@ -734,7 +734,8 @@ mod tests {
         ];
         for (path, direction, (sign_x, sign_y)) in cases {
             let region = scroller(rect(8, 8, 48, 48), "OO", path, direction);
-            let sequence = render_layout(&[region], canvas(), rate(), 1_500).expect("renders");
+            let sequence = render_layout(&[region], canvas(), rate(), 1_500, TextLimits::default())
+                .expect("renders");
             // Sample two frames while the block is well inside the rectangle.
             let mid = sequence.len() / 2;
             let a = lit(sequence.get(mid - 4).expect("early"));
@@ -764,7 +765,8 @@ mod tests {
             ScrollPath::LeftToRight,
             ScrollDirection::Normal,
         );
-        let sequence = render_layout(&[region], canvas(), rate(), 1_500).expect("renders");
+        let sequence = render_layout(&[region], canvas(), rate(), 1_500, TextLimits::default())
+            .expect("renders");
         let mut ever_lit = false;
         for i in 0..sequence.len() {
             for (x, y) in lit(sequence.get(i).expect("frame")) {
@@ -789,8 +791,14 @@ mod tests {
             ScrollPath::LeftToRight,
             ScrollDirection::Normal,
         );
-        let sequence =
-            render_layout(&[headline, ticker], canvas(), rate(), 1_500).expect("renders");
+        let sequence = render_layout(
+            &[headline, ticker],
+            canvas(),
+            rate(),
+            1_500,
+            TextLimits::default(),
+        )
+        .expect("renders");
         assert!(sequence.len() > 1, "the ticker animates the package");
 
         let mut ticker_ever_lit = false;
@@ -829,7 +837,14 @@ mod tests {
                 ScrollDirection::Normal,
             )
         };
-        let sequence = render_layout(&[short, long], canvas(), rate(), 1_500).expect("renders");
+        let sequence = render_layout(
+            &[short, long],
+            canvas(),
+            rate(),
+            1_500,
+            TextLimits::default(),
+        )
+        .expect("renders");
 
         // short: travel 72 at 1 px/frame -> 73 frames. long: ceil(72*25/12)+1 = 151.
         assert_eq!(sequence.len(), 151);
@@ -865,13 +880,15 @@ mod tests {
                 ScrollDirection::Normal,
             )
         };
-        let sequence = render_layout(&[region], canvas(), rate(), 1_500).expect("renders");
+        let sequence = render_layout(&[region], canvas(), rate(), 1_500, TextLimits::default())
+            .expect("renders");
         assert_eq!(sequence.len(), 361);
     }
 
     #[test]
     fn an_empty_region_list_is_refused() {
-        let err = render_layout(&[], canvas(), rate(), 1_500).expect_err("no regions");
+        let err = render_layout(&[], canvas(), rate(), 1_500, TextLimits::default())
+            .expect_err("no regions");
         assert_eq!(err.code(), "matrix_layout_no_regions");
     }
 
@@ -890,24 +907,43 @@ mod tests {
             })
             .collect();
         for region in &regions[..2] {
-            render_layout(std::slice::from_ref(region), canvas(), rate(), 1_500)
-                .expect("each region is individually valid");
+            render_layout(
+                std::slice::from_ref(region),
+                canvas(),
+                rate(),
+                1_500,
+                TextLimits::default(),
+            )
+            .expect("each region is individually valid");
         }
-        let err = render_layout(&regions, canvas(), rate(), 1_500).expect_err("too many");
+        let err = render_layout(&regions, canvas(), rate(), 1_500, TextLimits::default())
+            .expect_err("too many");
         assert_eq!(err.code(), "matrix_layout_too_many_regions");
     }
 
     #[test]
     fn a_zero_size_rect_is_refused() {
-        let err = render_layout(&[fixed(rect(0, 0, 0, 16), "HI")], canvas(), rate(), 1_500)
-            .expect_err("degenerate");
+        let err = render_layout(
+            &[fixed(rect(0, 0, 0, 16), "HI")],
+            canvas(),
+            rate(),
+            1_500,
+            TextLimits::default(),
+        )
+        .expect_err("degenerate");
         assert_eq!(err.code(), "matrix_layout_rect_degenerate");
     }
 
     #[test]
     fn a_rect_past_the_canvas_edge_is_refused() {
-        let err = render_layout(&[fixed(rect(40, 0, 32, 16), "HI")], canvas(), rate(), 1_500)
-            .expect_err("out of bounds");
+        let err = render_layout(
+            &[fixed(rect(40, 0, 32, 16), "HI")],
+            canvas(),
+            rate(),
+            1_500,
+            TextLimits::default(),
+        )
+        .expect_err("out of bounds");
         assert_eq!(err.code(), "matrix_layout_rect_out_of_bounds");
     }
 
@@ -917,7 +953,8 @@ mod tests {
             fixed(rect(0, 0, 32, 16), "A"),
             fixed(rect(16, 8, 32, 16), "B"),
         ];
-        let err = render_layout(&regions, canvas(), rate(), 1_500).expect_err("overlap");
+        let err = render_layout(&regions, canvas(), rate(), 1_500, TextLimits::default())
+            .expect_err("overlap");
         assert_eq!(err.code(), "matrix_layout_overlap");
     }
 
@@ -927,7 +964,7 @@ mod tests {
             fixed(rect(0, 0, 64, 16), "A"),
             fixed(rect(0, 16, 64, 16), "B"),
         ];
-        render_layout(&regions, canvas(), rate(), 1_500)
+        render_layout(&regions, canvas(), rate(), 1_500, TextLimits::default())
             .expect("half-open bounds make shared edges legal");
     }
 
@@ -939,6 +976,7 @@ mod tests {
             canvas(),
             rate(),
             1_500,
+            TextLimits::default(),
         )
         .expect_err("overflow");
         assert_eq!(err.code(), "matrix_layout_fixed_overflow");
@@ -958,7 +996,8 @@ mod tests {
                 },
                 ..fixed(rect(0, 0, 64, 16), "HI")
             };
-            let err = render_layout(&[region], canvas(), rate(), 1_500).expect_err("bad speed");
+            let err = render_layout(&[region], canvas(), rate(), 1_500, TextLimits::default())
+                .expect_err("bad speed");
             assert_eq!(err.code(), "matrix_layout_bad_speed");
         }
     }
@@ -995,7 +1034,8 @@ mod tests {
             ScrollDirection::Reverse,
         );
         for region in [too_tall, too_tall_diagonal, too_wide] {
-            let err = render_layout(&[region], canvas(), rate(), 1_500).expect_err("overflow");
+            let err = render_layout(&[region], canvas(), rate(), 1_500, TextLimits::default())
+                .expect_err("overflow");
             assert_eq!(err.code(), "matrix_layout_scroll_overflow");
         }
     }
@@ -1012,7 +1052,8 @@ mod tests {
             ScrollPath::TopLeftToBottomRight,
             ScrollDirection::Normal,
         );
-        let sequence = render_layout(&[diagonal], canvas(), rate(), 1_500).expect("renders");
+        let sequence = render_layout(&[diagonal], canvas(), rate(), 1_500, TextLimits::default())
+            .expect("renders");
         assert!(
             lit(sequence.get(0).expect("first")).is_empty(),
             "the band starts outside the rectangle"
@@ -1046,10 +1087,22 @@ mod tests {
                 direction,
             )
         };
-        let normal = render_layout(&[build(ScrollDirection::Normal)], canvas(), rate(), 1_500)
-            .expect("renders");
-        let reverse = render_layout(&[build(ScrollDirection::Reverse)], canvas(), rate(), 1_500)
-            .expect("renders");
+        let normal = render_layout(
+            &[build(ScrollDirection::Normal)],
+            canvas(),
+            rate(),
+            1_500,
+            TextLimits::default(),
+        )
+        .expect("renders");
+        let reverse = render_layout(
+            &[build(ScrollDirection::Reverse)],
+            canvas(),
+            rate(),
+            1_500,
+            TextLimits::default(),
+        )
+        .expect("renders");
         assert_eq!(normal.len(), reverse.len());
         for i in 0..normal.len() {
             assert_eq!(
@@ -1068,7 +1121,8 @@ mod tests {
             ScrollPath::LeftToRight,
             ScrollDirection::Normal,
         );
-        let err = render_layout(&[region], canvas(), rate(), 10).expect_err("over budget");
+        let err = render_layout(&[region], canvas(), rate(), 10, TextLimits::default())
+            .expect_err("over budget");
         assert_eq!(err.code(), "matrix_layout_over_budget");
     }
 
@@ -1082,7 +1136,10 @@ mod tests {
                         scale: 1,
                         ..TextStyle::default()
                     },
-                    ..fixed(rect(0, 0, 64, 16), &"x".repeat(MAX_TEXT_CHARS + 1))
+                    ..fixed(
+                        rect(0, 0, 64, 16),
+                        &"x".repeat(usize::from(TextLimits::default().chars) + 1),
+                    )
                 },
                 "matrix_text_too_long",
             ),
@@ -1098,7 +1155,8 @@ mod tests {
             ),
         ];
         for (region, code) in cases {
-            let err = render_layout(&[region], canvas(), rate(), 1_500).expect_err(code);
+            let err = render_layout(&[region], canvas(), rate(), 1_500, TextLimits::default())
+                .expect_err(code);
             assert_eq!(err.code(), code);
         }
     }
@@ -1136,7 +1194,8 @@ mod tests {
             },
             ..fixed(rect(0, 0, 64, 16), "HI")
         };
-        let sequence = render_layout(&[region], canvas(), rate(), 1_500).expect("renders");
+        let sequence = render_layout(&[region], canvas(), rate(), 1_500, TextLimits::default())
+            .expect("renders");
         let frame = sequence.get(0).expect("frame");
         for (x, y) in lit(frame) {
             assert!(
@@ -1211,8 +1270,10 @@ mod tests {
         ];
         let repeat = [repeat_scroller(0), pacemaker()];
 
-        let once_seq = render_layout(&once, canvas(), rate(), 1_500).expect("renders");
-        let repeat_seq = render_layout(&repeat, canvas(), rate(), 1_500).expect("renders");
+        let once_seq =
+            render_layout(&once, canvas(), rate(), 1_500, TextLimits::default()).expect("renders");
+        let repeat_seq = render_layout(&repeat, canvas(), rate(), 1_500, TextLimits::default())
+            .expect("renders");
 
         // Cadence does not change the package length: the longest single crossing
         // still sets it.
@@ -1229,7 +1290,8 @@ mod tests {
     fn repeat_cycles_tile_the_package_evenly() {
         let strip = rect(0, 0, 32, 12);
         let regions = [repeat_scroller(0), pacemaker()];
-        let sequence = render_layout(&regions, canvas(), rate(), 1_500).expect("renders");
+        let sequence = render_layout(&regions, canvas(), rate(), 1_500, TextLimits::default())
+            .expect("renders");
 
         // Count entry events: frames where the strip goes from empty to lit. A
         // 21-frame crossing tiles a 153-frame package into floor(153/21) = 7 cycles.
@@ -1255,8 +1317,10 @@ mod tests {
         let unphased = [repeat_scroller(0), pacemaker()];
         let phased = [repeat_scroller(500), pacemaker()];
 
-        let unphased_seq = render_layout(&unphased, canvas(), rate(), 1_500).expect("renders");
-        let phased_seq = render_layout(&phased, canvas(), rate(), 1_500).expect("renders");
+        let unphased_seq = render_layout(&unphased, canvas(), rate(), 1_500, TextLimits::default())
+            .expect("renders");
+        let phased_seq = render_layout(&phased, canvas(), rate(), 1_500, TextLimits::default())
+            .expect("renders");
 
         // Half a cycle of advance puts the phased region mid-crossing at frame zero,
         // where the unphased one is still fully outside its entry edge.
@@ -1267,7 +1331,8 @@ mod tests {
     #[test]
     fn a_phase_beyond_the_cycle_is_refused() {
         let regions = [repeat_scroller(1_000), pacemaker()];
-        let err = render_layout(&regions, canvas(), rate(), 1_500).expect_err("bad phase");
+        let err = render_layout(&regions, canvas(), rate(), 1_500, TextLimits::default())
+            .expect_err("bad phase");
         assert_eq!(err.code(), "matrix_layout_bad_phase");
     }
 }

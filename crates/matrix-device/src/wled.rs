@@ -11,7 +11,7 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum WledError {
-    #[error("{operation} to {url} failed: {source}")]
+    #[error("{operation} to {url} failed: {}", with_causes(source))]
     Transport {
         operation: &'static str,
         url: String,
@@ -19,10 +19,14 @@ pub enum WledError {
         source: reqwest::Error,
     },
 
-    #[error("{url} returned HTTP {status}")]
-    Status { url: String, status: u16 },
+    #[error("{url} returned HTTP {status}: {body}")]
+    Status {
+        url: String,
+        status: u16,
+        body: String,
+    },
 
-    #[error("could not decode the response from {url}: {source}")]
+    #[error("could not decode the response from {url}: {}", with_causes(source))]
     Decode {
         url: String,
         #[source]
@@ -31,6 +35,18 @@ pub enum WledError {
 
     #[error("base URL {0:?} is not usable")]
     InvalidBase(String),
+}
+
+/// An error with everything that led to it. The HTTP client's own message leaves out
+/// why a connection failed.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        text.push_str(&format!(": {error}"));
+        cause = error.source();
+    }
+    text
 }
 
 impl WledError {
@@ -155,6 +171,22 @@ impl StateUpdate {
     }
 }
 
+/// The response, or the panel's own words when it refuses.
+async fn accepted(
+    url: String,
+    response: reqwest::Response,
+) -> Result<reqwest::Response, WledError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    Err(WledError::Status {
+        url,
+        status: status.as_u16(),
+        body: response.text().await.unwrap_or_else(|e| with_causes(&e)),
+    })
+}
+
 /// HTTP client for one panel.
 #[derive(Debug, Clone)]
 pub struct WledClient {
@@ -201,13 +233,7 @@ impl WledClient {
                 source,
             })?;
 
-        let status = response.status();
-        if !status.is_success() {
-            return Err(WledError::Status {
-                url,
-                status: status.as_u16(),
-            });
-        }
+        let response = accepted(url.clone(), response).await?;
 
         response
             .json::<DeviceInfo>()
@@ -234,13 +260,7 @@ impl WledClient {
                 source,
             })?;
 
-        let status = response.status();
-        if !status.is_success() {
-            return Err(WledError::Status {
-                url,
-                status: status.as_u16(),
-            });
-        }
+        accepted(url, response).await?;
         Ok(())
     }
 
@@ -366,12 +386,16 @@ mod tests {
 
     #[tokio::test]
     async fn an_http_error_is_reported_as_a_status_not_a_decode_failure() {
-        let panel = FakePanel::start("{}", "500 Internal Server Error");
+        let panel = FakePanel::start(r#"{"error":9}"#, "500 Internal Server Error");
         let err = client_for(&panel)
             .info()
             .await
             .expect_err("a 500 must not be parsed as info");
         assert_eq!(err.code(), "wled_http_status");
+        assert!(
+            err.to_string().ends_with(r#"HTTP 500: {"error":9}"#),
+            "{err}"
+        );
     }
 
     #[tokio::test]
