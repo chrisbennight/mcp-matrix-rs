@@ -32,9 +32,11 @@ pub fn router(
     files: Option<Arc<files::FilePlane>>,
     storage: Option<Arc<files::s3::Storage>>,
 ) -> axum::Router {
-    // The transport's own request limit leaves no room for a larger inline setting.
+    // A large inline setting needs a larger request than the transport's own limit: the
+    // media in base64 and 64 KiB for the rest of the call.
     let mut transport = StreamableHttpServerConfig::default();
-    transport.max_request_body_bytes += engine.limits.max_inline_bytes as usize / 3 * 4;
+    let inline = engine.limits.max_inline_bytes as usize / 3 * 4 + 64 * 1024;
+    transport.max_request_body_bytes = transport.max_request_body_bytes.max(inline);
     let service_for = |storage: Option<Arc<files::s3::Storage>>| {
         let mut handler =
             MatrixHandler::new(engine.clone(), binaries.clone()).with_files(files.clone());

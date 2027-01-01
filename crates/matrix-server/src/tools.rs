@@ -494,7 +494,10 @@ pub async fn show_text(
     text: &str,
     play_now: bool,
 ) -> Result<(AssetReport, Option<String>), ToolError> {
-    let style = matrix_text::TextStyle::default();
+    let style = matrix_text::TextStyle {
+        scale: default_text_scale(engine),
+        ..Default::default()
+    };
     let _slot = engine.acquire_decode_slot().await?;
     let sequence = matrix_text::render(
         text,
@@ -509,7 +512,13 @@ pub async fn show_text(
 
 /// Characters visible at once on the configured canvas at the default text scale.
 pub fn text_visible_chars(engine: &Arc<Engine>) -> usize {
-    matrix_text::visible_chars(engine.canvas, matrix_text::TextStyle::default().scale)
+    matrix_text::visible_chars(engine.canvas, default_text_scale(engine))
+}
+
+/// The default text scale, or the largest allowed one if that is smaller.
+fn default_text_scale(engine: &Engine) -> u8 {
+    let scale = matrix_text::TextStyle::default().scale;
+    scale.min(engine.limits.max_text_scale)
 }
 
 /// A region's bounds on the canvas, in pixels.
@@ -526,9 +535,9 @@ pub struct RectParam {
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RegionStyleParam {
-    /// Integer glyph magnification, 1 to 4. Defaults to 2.
+    /// Integer glyph magnification. Defaults to 2. The server's setting for the
+    /// largest value is 4 by default.
     #[serde(default = "default_region_scale")]
-    /// At most the server's setting, 4 by default.
     #[schemars(range(min = 1))]
     pub scale: u8,
     /// Text color as `#rrggbb`. Defaults to white.

@@ -55,8 +55,8 @@ impl Storage {
         let bearer = setting("MATRIX_AGW_BEARER")?;
         let bucket = setting("MATRIX_S3_BUCKET")?;
         let region = setting("MATRIX_S3_REGION")?;
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
+        #[derive(Deserialize, Default)]
+        #[serde(rename_all = "camelCase", default)]
         struct Credentials {
             access_key_id: String,
             secret_access_key: String,
@@ -72,10 +72,15 @@ impl Storage {
                     e.column()
                 )
             })?;
-        ensure!(
-            !keys.access_key_id.is_empty() && !keys.secret_access_key.is_empty(),
-            "MATRIX_S3_CREDENTIALS_JSON has an empty accessKeyId or secretAccessKey"
-        );
+        for (name, value) in [
+            ("accessKeyId", &keys.access_key_id),
+            ("secretAccessKey", &keys.secret_access_key),
+        ] {
+            ensure!(
+                !value.is_empty(),
+                "MATRIX_S3_CREDENTIALS_JSON has no {name}"
+            );
+        }
         let client = AmazonS3Builder::new()
             .with_endpoint(endpoint)
             .with_bucket_name(&bucket)

@@ -233,13 +233,16 @@ fn strip_environment(command: &mut Command) {
     command.env_clear();
 }
 
-/// Read what a child says about its failure: the first 8 KiB. The rest is read and
-/// dropped, because a child blocks on a pipe that nobody empties.
+/// Read what a child says, to the end, and keep the last 8 KiB. The reason it stopped
+/// comes last, and a child blocks on a pipe that nobody empties.
 fn drain_stderr(mut stderr: tokio::process::ChildStderr) -> tokio::task::JoinHandle<String> {
     tokio::spawn(async move {
         let mut kept = Vec::new();
-        let _ = (&mut stderr).take(8192).read_to_end(&mut kept).await;
-        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        let mut chunk = [0u8; 4096];
+        while let Ok(n @ 1..) = stderr.read(&mut chunk).await {
+            kept.extend_from_slice(&chunk[..n]);
+            kept.drain(..kept.len().saturating_sub(8192));
+        }
         String::from_utf8_lossy(&kept).trim().to_owned()
     })
 }
@@ -472,16 +475,18 @@ pub(crate) async fn probe_with_argv(
     // a frame size, leaves the real dimensions unknown — and an unknown dimension is
     // exactly the case the cap exists for. Passing here would delete the limit whenever
     // the source is odd enough to confuse the probe.
+    let detail = stderr_task.await.unwrap_or_default();
     if !status.success() {
         return Err(MediaError::Decoder(format!(
-            "probe rejected the source: exit {status}: {}",
-            stderr_task.await.unwrap_or_default()
+            "probe rejected the source: exit {status}: {detail}"
         )));
     }
 
     let raw = String::from_utf8_lossy(&stdout_bytes);
     let (width, height) = ffmpeg::parse_probe_dimensions(&raw).ok_or_else(|| {
-        MediaError::Decoder("probe did not report a frame size for the source".into())
+        MediaError::Decoder(format!(
+            "probe did not report a frame size for the source: {detail}"
+        ))
     })?;
 
     limits
@@ -619,13 +624,17 @@ pub(crate) async fn run_decoder_until(
         .map_err(|_| MediaError::Limit(LimitError::DecodeTimeout(params.limits.decode_timeout)))?
         .map_err(|e| MediaError::Decoder(format!("decoder failed: {e}")))?;
 
+    let detail = stderr_task.await.unwrap_or_default();
     if !status.success() {
-        let detail = stderr_task.await.unwrap_or_default();
         return Err(MediaError::Decoder(format!(
             "decoder exited {status}: {detail}"
         )));
     }
-    stderr_task.abort();
+    if raw.is_empty() && !detail.is_empty() {
+        return Err(MediaError::Decoder(format!(
+            "decoder produced no frames: {detail}"
+        )));
+    }
 
     // FFmpeg was asked for one frame beyond the cap. Receiving it means the source ran
     // past the limit and what arrived is a prefix, so it is refused rather than played.
