@@ -143,6 +143,9 @@ pub enum LayoutError {
     #[error("layout would render {frames} frames, budget is {budget}")]
     OverBudget { frames: u64, budget: u64 },
 
+    #[error("the regions hold {chars} characters, the decode memory has room for {room}")]
+    TooManyChars { chars: u64, room: u64 },
+
     #[error("frame construction failed: {0}")]
     Frame(#[from] FrameError),
 }
@@ -160,7 +163,7 @@ impl LayoutError {
             Self::BadSpeed { .. } => "matrix_layout_bad_speed",
             Self::BadPhase { .. } => "matrix_layout_bad_phase",
             Self::Overlap { .. } => "matrix_layout_overlap",
-            Self::OverBudget { .. } => "matrix_layout_over_budget",
+            Self::OverBudget { .. } | Self::TooManyChars { .. } => "matrix_layout_over_budget",
             Self::Frame(inner) => inner.code(),
         }
     }
@@ -271,6 +274,12 @@ pub fn render_layout(
         });
     }
 
+    // Every region's glyphs are held at once, so together they get the memory of the frames.
+    let chars = regions.iter().map(|r| r.text.chars().count() as u64).sum();
+    let room = frame_budget.saturating_mul(canvas.byte_len() as u64) / GLYPH_PX as u64;
+    if chars > room {
+        return Err(LayoutError::TooManyChars { chars, room });
+    }
     for (region, prep) in regions.iter().zip(&mut prepared) {
         prep.glyphs = glyph_run(&region.text);
     }
@@ -1026,6 +1035,35 @@ mod tests {
         );
         let err = render_layout(&[region], canvas(), rate(), 10).expect_err("over budget");
         assert_eq!(err.code(), "matrix_layout_over_budget");
+    }
+
+    #[test]
+    fn regions_share_one_memory_budget_for_their_characters() {
+        let text = "A".repeat(15_000);
+        let regions: Vec<_> = (0..8)
+            .map(|row| {
+                let mut region = scroller(
+                    rect(0, row * 8, 64, 8),
+                    &text,
+                    ScrollPath::LeftToRight,
+                    ScrollDirection::Normal,
+                );
+                if let RegionBehavior::Scroll { speed_px_s, .. } = &mut region.behavior {
+                    *speed_px_s = u16::MAX;
+                }
+                region
+            })
+            .collect();
+        // Each crossing takes 46 frames. Sixty frames of memory hold 92,160 glyphs.
+        assert!(render_layout(&regions[..1], canvas(), rate(), 60).is_ok());
+        let err = render_layout(&regions, canvas(), rate(), 60).expect_err("too many characters");
+        assert!(matches!(
+            err,
+            LayoutError::TooManyChars {
+                chars: 120_000,
+                room: 92_160
+            }
+        ));
     }
 
     #[test]

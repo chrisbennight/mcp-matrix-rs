@@ -119,6 +119,8 @@ impl AssetStore {
     }
 }
 
+pub(crate) const MIB: u64 = 1024 * 1024;
+
 /// Default memory for resident normalized assets: eight of the largest one the default
 /// decode memory admits.
 pub const DEFAULT_ASSET_MEMORY_BYTES: u64 = 192 * 1024 * 1024;
@@ -154,7 +156,7 @@ pub struct Engine {
     /// subprocess competing with the playout pump for CPU. One decode per CPU this
     /// process may use; further submissions wait.
     decodes: tokio::sync::Semaphore,
-    /// The asset memory setting again, in KiB, for the bodies of running requests.
+    /// The asset memory setting again, in MiB, for the bodies of running requests.
     requests: tokio::sync::Semaphore,
 }
 
@@ -207,7 +209,7 @@ impl Engine {
             decodes: tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(1, usize::from),
             ),
-            requests: tokio::sync::Semaphore::new((asset_memory_bytes / 1024) as usize),
+            requests: tokio::sync::Semaphore::new(asset_memory_bytes.div_ceil(MIB) as usize),
         })
     }
 
@@ -228,13 +230,16 @@ impl Engine {
     }
 
     /// Hold memory for a request body, waiting until it is free. `None` when the body
-    /// alone is larger than the setting.
+    /// alone is larger than the setting. A call under 1 MiB never waits.
     pub async fn reserve_request(&self, bytes: u64) -> Option<tokio::sync::SemaphorePermit<'_>> {
         if bytes > self.asset_memory_bytes {
             return None;
         }
-        let kib = u32::try_from(bytes / 1024).ok()?;
-        self.requests.acquire_many(kib).await.ok()
+        let mib = if bytes < MIB { 0 } else { bytes.div_ceil(MIB) };
+        self.requests
+            .acquire_many(u32::try_from(mib).ok()?)
+            .await
+            .ok()
     }
 
     fn mint(&self, prefix: &str) -> String {
@@ -573,10 +578,12 @@ mod tests {
         let engine = engine();
         let all = engine.reserve_request(DEFAULT_ASSET_MEMORY_BYTES).await;
         assert!(all.is_some());
-        let waiting = engine.reserve_request(1024);
+        let waiting = engine.reserve_request(MIB);
         tokio::pin!(waiting);
         let early = tokio::time::timeout(Duration::from_millis(20), &mut waiting).await;
         assert!(early.is_err(), "no memory is free yet");
+        let small = tokio::time::timeout(Duration::from_millis(20), engine.reserve_request(500));
+        assert!(small.await.is_ok(), "small calls do not wait");
         drop(all);
         assert!(waiting.await.is_some());
         let oversized = engine.reserve_request(DEFAULT_ASSET_MEMORY_BYTES + 1).await;

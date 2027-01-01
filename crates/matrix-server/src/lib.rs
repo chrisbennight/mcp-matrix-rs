@@ -31,9 +31,7 @@ async fn reserve_memory(
     let length = request.headers().get(header::CONTENT_LENGTH);
     let bytes = match length.and_then(|value| value.to_str().ok()?.parse().ok()) {
         Some(bytes) => bytes,
-        None if request.method() == Method::POST => {
-            (max_request_bytes(&engine) as u64).min(engine.asset_memory_bytes)
-        }
+        None if request.method() == Method::POST => max_request_bytes(&engine),
         None => 0,
     };
     let Some(_reserved) = engine.reserve_request(bytes).await else {
@@ -43,13 +41,11 @@ async fn reserve_memory(
     next.run(request).await
 }
 
-/// Room for the largest source as base64, and the rest of the request.
-fn max_request_bytes(engine: &Engine) -> usize {
-    usize::try_from(engine.media_limits.max_source_bytes)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(4)
-        / 3
-        + 1024 * 1024
+/// Room for the largest source as base64 and the rest of the request, within the memory
+/// that requests can reserve.
+fn max_request_bytes(engine: &Engine) -> u64 {
+    let source = engine.media_limits.max_source_bytes.saturating_mul(4) / 3;
+    (source + state::MIB).min(engine.asset_memory_bytes)
 }
 
 /// The HTTP application: `/healthz` and the MCP transport at `/mcp`.
@@ -80,7 +76,9 @@ pub fn router(
                 .with_legacy_session_mode(false)
                 .with_json_response(true)
                 .with_allowed_hosts(allowed_hosts.clone())
-                .with_max_request_body_bytes(max_request_bytes(&engine)),
+                .with_max_request_body_bytes(
+                    usize::try_from(max_request_bytes(&engine)).unwrap_or(usize::MAX),
+                ),
         )
     };
 
