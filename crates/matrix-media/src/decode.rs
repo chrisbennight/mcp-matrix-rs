@@ -234,16 +234,22 @@ fn strip_environment(command: &mut Command) {
 }
 
 /// Read what a child says, to the end, because it blocks on a pipe that nobody empties.
-/// The first and last 4 KiB are kept: the first error and the reason it stopped.
+/// The first and last 4 KiB are kept: the first error and the reason it stopped. A
+/// mark shows where the rest was.
 fn drain_stderr(mut stderr: tokio::process::ChildStderr) -> tokio::task::JoinHandle<String> {
     tokio::spawn(async move {
         let mut kept = Vec::new();
         let mut chunk = [0u8; 4096];
+        let mut cut = false;
         while let Ok(n @ 1..) = stderr.read(&mut chunk).await {
             kept.extend_from_slice(&chunk[..n]);
             if kept.len() > 8192 {
                 kept.drain(4096..kept.len() - 4096);
+                cut = true;
             }
+        }
+        if cut {
+            kept.splice(4096..4096, *b"\n[...]\n");
         }
         String::from_utf8_lossy(&kept).trim().to_owned()
     })
@@ -633,9 +639,7 @@ pub(crate) async fn run_decoder_until(
         )));
     }
     if raw.is_empty() && !detail.is_empty() {
-        return Err(MediaError::Decoder(format!(
-            "decoder produced no frames: {detail}"
-        )));
+        return Err(MediaError::NoFrames(detail));
     }
 
     // FFmpeg was asked for one frame beyond the cap. Receiving it means the source ran

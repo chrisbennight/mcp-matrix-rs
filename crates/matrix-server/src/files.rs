@@ -55,6 +55,9 @@ pub enum FileError {
     )]
     UnknownTicket,
 
+    #[error("the transfer needs the {TRANSFER_CREDENTIAL_HEADER} header from its authorization")]
+    NoCredential,
+
     #[error(
         "that reference was issued with another credential, to another caller or for other arguments"
     )]
@@ -89,6 +92,7 @@ impl FileError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::UnknownTicket => "matrix_file_unknown_ticket",
+            Self::NoCredential => "matrix_file_no_credential",
             Self::BadCredential => "matrix_file_bad_credential",
             Self::Expired => "matrix_file_expired",
             Self::TooManyStaged { .. } => "matrix_file_too_many_staged",
@@ -105,7 +109,9 @@ impl FileError {
     pub fn http_status(&self) -> axum::http::StatusCode {
         use axum::http::StatusCode;
         match self {
-            Self::UnknownTicket | Self::BadCredential | Self::Expired => StatusCode::FORBIDDEN,
+            Self::UnknownTicket | Self::NoCredential | Self::BadCredential | Self::Expired => {
+                StatusCode::FORBIDDEN
+            }
             Self::TooManyStaged { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::DeclaredTooLarge { .. } | Self::SizeMismatch { .. } => {
                 StatusCode::PAYLOAD_TOO_LARGE
@@ -932,7 +938,7 @@ async fn ingest(
     use axum::response::IntoResponse as _;
 
     let Some(credential) = presented_credential(&headers) else {
-        return refusal(&FileError::BadCredential);
+        return refusal(&FileError::NoCredential);
     };
 
     // `id` is only ever a map key. The path a transfer writes to was minted with the
