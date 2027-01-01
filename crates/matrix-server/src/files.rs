@@ -50,13 +50,20 @@ const TOKEN_BYTES: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum FileError {
-    #[error("no upload authorization matches that reference")]
+    #[error(
+        "nothing matches that reference: it was never issued, was already used, or has expired"
+    )]
     UnknownTicket,
 
-    #[error("the transfer credential is not valid for this authorization")]
+    #[error("the transfer needs the {TRANSFER_CREDENTIAL_HEADER} header from its authorization")]
+    NoCredential,
+
+    #[error(
+        "that reference was issued with another credential, to another caller or for other arguments"
+    )]
     BadCredential,
 
-    #[error("the upload window has closed")]
+    #[error("that reference has expired")]
     Expired,
 
     #[error("{staged} sources are already staged; consume or expire one first")]
@@ -71,6 +78,9 @@ pub enum FileError {
     #[error("the transfer's digest does not match the declared digest")]
     DigestMismatch,
 
+    #[error("the declared digest is not a SHA-256 value in the documented encoding")]
+    BadDigest,
+
     #[error("unsupported digest algorithm {0:?}")]
     UnsupportedDigest(String),
 
@@ -82,28 +92,16 @@ impl FileError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::UnknownTicket => "matrix_file_unknown_ticket",
+            Self::NoCredential => "matrix_file_no_credential",
             Self::BadCredential => "matrix_file_bad_credential",
             Self::Expired => "matrix_file_expired",
             Self::TooManyStaged { .. } => "matrix_file_too_many_staged",
             Self::DeclaredTooLarge { .. } => "matrix_file_declared_too_large",
             Self::SizeMismatch { .. } => "matrix_file_size_mismatch",
             Self::DigestMismatch => "matrix_file_digest_mismatch",
+            Self::BadDigest => "matrix_file_bad_digest",
             Self::UnsupportedDigest(_) => "matrix_file_unsupported_digest",
             Self::Staging(_) => "matrix_file_staging_failed",
-        }
-    }
-
-    /// The code the ingest route puts on the wire.
-    ///
-    /// Every way of failing to present valid authority collapses to one value. The
-    /// internal codes stay distinct for the operator's log, but a caller must not be
-    /// able to tell a live authorization it guessed wrong from one that never existed,
-    /// was already used, or has expired — each of those answers is an oracle for which
-    /// identifiers are real.
-    pub fn public_code(&self) -> &'static str {
-        match self {
-            Self::UnknownTicket | Self::BadCredential | Self::Expired => "matrix_file_unauthorized",
-            other => other.code(),
         }
     }
 
@@ -111,12 +109,16 @@ impl FileError {
     pub fn http_status(&self) -> axum::http::StatusCode {
         use axum::http::StatusCode;
         match self {
-            Self::UnknownTicket | Self::BadCredential | Self::Expired => StatusCode::FORBIDDEN,
+            Self::UnknownTicket | Self::NoCredential | Self::BadCredential | Self::Expired => {
+                StatusCode::FORBIDDEN
+            }
             Self::TooManyStaged { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::DeclaredTooLarge { .. } | Self::SizeMismatch { .. } => {
                 StatusCode::PAYLOAD_TOO_LARGE
             }
-            Self::DigestMismatch | Self::UnsupportedDigest(_) => StatusCode::BAD_REQUEST,
+            Self::DigestMismatch | Self::BadDigest | Self::UnsupportedDigest(_) => {
+                StatusCode::BAD_REQUEST
+            }
             Self::Staging(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -649,7 +651,14 @@ impl FilePlane {
         // unused authorization applies here.
         tokio::time::timeout(self.config.ttl, self.stream_into(&ticket, chunks))
             .await
-            .unwrap_or(Err(FileError::Expired))
+            .unwrap_or_else(|_| Err(self.stalled()))
+    }
+
+    fn stalled(&self) -> FileError {
+        FileError::Staging(format!(
+            "the transfer took longer than MATRIX_FILE_TTL_SECS ({} s)",
+            self.config.ttl.as_secs()
+        ))
     }
 
     async fn stream_into<S, E>(&self, ticket: &Ticket, mut chunks: S) -> Result<(), FileError>
@@ -737,15 +746,15 @@ impl FilePlane {
     /// Consume a staged source by the URI this server minted for it.
     ///
     /// Single-use: the entry is removed, so a reference cannot be replayed to decode the
-    /// same bytes twice or to outlive the call that named it. Returns `None` for anything
-    /// this plane did not stage, which is what makes an unrecognised reference a refusal
-    /// rather than a lookup somewhere else.
-    pub async fn take(&self, uri: &str) -> Option<Staged> {
-        self.take_for(uri, None).await
-    }
-
-    pub(crate) async fn take_for(&self, uri: &str, subject: Option<s3::Subject>) -> Option<Staged> {
-        let id = uri.strip_prefix(STAGED_PREFIX)?;
+    /// same bytes twice or to outlive the call that named it.
+    pub(crate) fn take_for(
+        &self,
+        uri: &str,
+        subject: Option<s3::Subject>,
+    ) -> Result<Staged, FileError> {
+        let id = uri
+            .strip_prefix(STAGED_PREFIX)
+            .ok_or(FileError::UnknownTicket)?;
         let ttl = self.config.ttl;
 
         let mut staged = {
@@ -754,10 +763,11 @@ impl FilePlane {
             // first would let a concurrent authorization observe neither and admit work
             // past the ceiling.
             let mut entries = self.staged.lock().expect("transfer state lock");
-            if entries.get(id)?.owner != subject.map(|s| s.0) {
-                return None;
+            let staged = entries.get(id).ok_or(FileError::UnknownTicket)?;
+            if staged.owner != subject.map(|s| s.0) {
+                return Err(FileError::BadCredential);
             }
-            let staged = entries.remove(id)?;
+            let staged = entries.remove(id).ok_or(FileError::UnknownTicket)?;
 
             // Checked here rather than left to the sweeper. This reference is the only
             // thing authorizing consumption, so "expiring" has to be a fact about
@@ -765,7 +775,7 @@ impl FilePlane {
             // up to that long past its window. Removing the expired entry on the way
             // out lets its file go with it.
             if Instant::now().saturating_duration_since(staged.staged_at) > ttl {
-                return None;
+                return Err(FileError::Expired);
             }
 
             self.consuming
@@ -776,7 +786,12 @@ impl FilePlane {
         // Keeps occupying the ceiling until its file is gone: a submission can queue for
         // a decode slot for a long time, and the bytes are on disk for all of it.
         staged.consuming = Some(self.consuming.clone());
-        Some(staged)
+        Ok(staged)
+    }
+
+    #[cfg(test)]
+    async fn take(&self, uri: &str) -> Option<Staged> {
+        self.take_for(uri, None).ok()
     }
 
     /// Drop authorizations and staged bytes that outlived their window.
@@ -815,8 +830,8 @@ fn decode_digest(value: &str) -> Result<[u8; 32], FileError> {
     use base64::Engine as _;
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(value)
-        .map_err(|_| FileError::DigestMismatch)?;
-    raw.try_into().map_err(|_| FileError::DigestMismatch)
+        .map_err(|_| FileError::BadDigest)?;
+    raw.try_into().map_err(|_| FileError::BadDigest)
 }
 
 /// Clear anything a previous process left in the staging directory.
@@ -923,10 +938,7 @@ async fn ingest(
     use axum::response::IntoResponse as _;
 
     let Some(credential) = presented_credential(&headers) else {
-        return refusal(
-            StatusCode::FORBIDDEN,
-            FileError::BadCredential.public_code(),
-        );
+        return refusal(&FileError::NoCredential);
     };
 
     // `id` is only ever a map key. The path a transfer writes to was minted with the
@@ -939,18 +951,17 @@ async fn ingest(
         // No body, and deliberately nothing about where the bytes went.
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {
-            // The operator's log keeps the precise reason; the caller gets the bounded one.
-            tracing::warn!(code = e.code(), "refused a transfer");
-            refusal(e.http_status(), e.public_code())
+            tracing::warn!(code = e.code(), error = %e, "refused a transfer");
+            refusal(&e)
         }
     }
 }
 
-/// A bounded, machine-readable refusal. The stable contract is the code, and no refusal
-/// carries a storage path, an identifier, or any part of a credential.
-fn refusal(status: axum::http::StatusCode, code: &str) -> axum::response::Response {
+/// A refusal: a stable code for programs and the reason for people.
+fn refusal(error: &FileError) -> axum::response::Response {
     use axum::response::IntoResponse as _;
-    (status, axum::Json(serde_json::json!({ "error": code }))).into_response()
+    let body = serde_json::json!({ "error": error.code(), "message": error.to_string() });
+    (error.http_status(), axum::Json(body)).into_response()
 }
 
 fn presented_credential(headers: &axum::http::HeaderMap) -> Option<&str> {
@@ -1393,23 +1404,6 @@ mod tests {
             .await
             .expect("joined")
             .expect("transfer completes");
-    }
-
-    #[test]
-    fn every_way_of_failing_to_present_authority_looks_the_same_on_the_wire() {
-        // Telling these apart would confirm which identifiers are real.
-        let uniform = FileError::UnknownTicket.public_code();
-        assert_eq!(FileError::BadCredential.public_code(), uniform);
-        assert_eq!(FileError::Expired.public_code(), uniform);
-        assert_eq!(
-            FileError::UnknownTicket.http_status(),
-            FileError::BadCredential.http_status()
-        );
-        // Refusals that say nothing about identifiers keep their own code.
-        assert_eq!(
-            FileError::DigestMismatch.public_code(),
-            "matrix_file_digest_mismatch"
-        );
     }
 
     #[tokio::test]

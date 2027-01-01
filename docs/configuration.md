@@ -13,6 +13,20 @@ variable listed below. Run `matrix-server --help` for the corresponding option n
 | `MATRIX_HEIGHT` | no | `64` | Render canvas height in pixels |
 | `MATRIX_TARGET_FPS` | no | `25` | Requested whole-frame rate from 1 through 240 |
 | `MATRIX_DEVICE_TIMEOUT_MS` | no | `3000` | Timeout for WLED JSON API calls |
+| `MATRIX_MAX_SOURCE_MB` | no | `64` | Largest media source, in MiB |
+| `MATRIX_MAX_DURATION_SECS` | no | `60` | Longest media source, in seconds |
+| `MATRIX_MAX_SOURCE_DIMENSION` | no | `8192` | Largest width or height of a media source, in pixels |
+| `MATRIX_MAX_FRAMES` | no | `1800` | Most frames in one asset |
+| `MATRIX_MAX_DECODE_MEMORY_MB` | no | `48` | Memory for the frames of one decode, in MiB. An asset keeps at most half of it |
+| `MATRIX_DECODE_TIMEOUT_SECS` | no | `30` | Time one decode may take, in seconds |
+| `MATRIX_MAX_ASSETS` | no | `8` | Assets kept in memory. The oldest is dropped when another arrives |
+| `MATRIX_MAX_DECODES` | no | `2` | Decodes and text renderings that run at the same time |
+| `MATRIX_MAX_DECODE_WAITERS` | no | `4` | Requests that may wait for one of them to finish |
+| `MATRIX_DECODE_QUEUE_SECS` | no | `45` | How long such a request waits before it is refused, in seconds |
+| `MATRIX_MAX_INLINE_BYTES` | no | `16384` | Largest media inside a tool argument, in bytes before base64 |
+| `MATRIX_MAX_TEXT_CHARS` | no | `100` | Longest text, in characters |
+| `MATRIX_MAX_TEXT_SCALE` | no | `4` | Largest text magnification |
+| `MATRIX_MAX_TEXT_REGIONS` | no | `16` | Most regions in one text layout |
 | `MATRIX_DECODER_ADDRESS_SPACE_MB` | no | `2048` | Address-space ceiling imposed on each decoder subprocess. Raise it on a host with many CPUs; see below |
 | `MATRIX_FFMPEG_BIN` | no | `ffmpeg` | FFmpeg executable path |
 | `MATRIX_FFPROBE_BIN` | no | `ffprobe` | ffprobe executable path |
@@ -21,6 +35,11 @@ variable listed below. Run `matrix-server --help` for the corresponding option n
 | `MATRIX_FILE_STAGING_DIR` | no | `/tmp/matrix-staging` | Directory transfers are staged in. Created if absent and restricted to the server's own user |
 | `MATRIX_FILE_TTL_SECS` | no | `300` | How long an unused authorization or an unconsumed staged transfer survives |
 | `MATRIX_FILE_MAX_STAGED` | no | `4` | Ceiling on authorizations and staged transfers outstanding at once |
+
+Raise the memory of the container along with `MATRIX_MAX_DECODE_MEMORY_MB`,
+`MATRIX_MAX_ASSETS`, `MATRIX_MAX_DECODES` and `MATRIX_MAX_INLINE_BYTES`. Text and media
+must also fit the frame limits. A gateway in front of the server can have a lower request
+limit of its own.
 
 The width and height must describe the WLED matrix layout. The server reports the
 dimensions returned by WLED but does not currently reconcile a mismatch automatically.
@@ -121,7 +140,7 @@ verified local copy.
 ## The transfer plane
 
 Unset `MATRIX_FILE_PUBLIC_URL` is the default and means inline-only: `matrix_submit_asset`
-takes a `data:` URI up to 16 KiB and nothing else, `files/authorizeUpload` answers
+takes a `data:` URI up to `MATRIX_MAX_INLINE_BYTES` and nothing else, `files/authorizeUpload` answers
 method-not-found, and the published tool schema says nothing about files. That
 method-not-found is the contract — a file-aware intermediary reads it as "this upstream
 has no native file transfer" and stops asking.

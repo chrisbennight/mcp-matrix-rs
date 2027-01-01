@@ -186,8 +186,9 @@ server has no client authentication, and the ticket is the only thing linking th
 Ticket identifiers and transfer credentials therefore come from the platform CSPRNG, the
 credential is stored hashed and compared in constant time, and it travels in a request
 header rather than the descriptor URL so it stays out of proxy access logs. An unknown
-ticket and a wrong credential return the same refusal, because distinguishing them would
-confirm which identifiers exist.
+ticket, a wrong credential and an expired ticket return different refusals, so a caller
+can see what to correct. That confirms whether a known identifier is still waiting, and
+gives no access to it.
 
 None of that is a substitute for the operator's boundary. It bounds what a leaked
 descriptor is worth — one transfer, of one declared size and digest, for a few minutes.

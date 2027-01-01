@@ -1091,7 +1091,7 @@ async fn media_past_the_inline_cap_reaches_the_panel_by_reference() {
 
     // Four times the inline cap: this payload cannot be submitted as a tool argument at
     // all, which is the whole reason the transfer plane exists.
-    let payload = vec![0xA5u8; matrix_server::tools::MAX_INLINE_BYTES * 4];
+    let payload = vec![0xA5u8; 64 * 1024];
     let digest =
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(&payload));
 
@@ -1214,10 +1214,38 @@ async fn media_past_the_inline_cap_reaches_the_panel_by_reference() {
         )
         .await;
     assert_eq!(
-        replayed["error"]["data"]["code"], "matrix_unsupported_source",
-        "a spent reference is just an unrecognised one: {replayed}"
+        replayed["error"]["data"]["code"], "matrix_file_unknown_ticket",
+        "a spent reference no longer exists: {replayed}"
     );
 
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_raised_inline_setting_admits_what_the_transport_refuses_by_default() {
+    let panel = UdpSocket::bind("127.0.0.1:0").await.expect("bind panel");
+    let scratch = std::env::temp_dir().join(format!("matrix-inline-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).expect("scratch");
+    let engine = Engine::with_limits(
+        canvas(),
+        Rate::new(25).expect("rate"),
+        WledClient::new(fake_panel(PANEL_INFO), Duration::from_millis(500)).expect("client"),
+        panel.local_addr().expect("panel addr"),
+        matrix_media::Limits::default(),
+        matrix_server::state::ServerLimits {
+            max_inline_bytes: 5 * 1024 * 1024,
+            ..Default::default()
+        },
+    );
+    let server = WireServer::start(engine, stand_in_binaries(&scratch)).await;
+    let payload = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 5 * 1024 * 1024]);
+    let response = server
+        .call_tool(
+            "matrix_submit_asset",
+            serde_json::json!({ "source": format!("data:image/png;base64,{payload}") }),
+        )
+        .await;
+    assert_eq!(tool_payload(&response)["source_bytes"], 5 * 1024 * 1024);
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
@@ -1243,7 +1271,6 @@ async fn a_caller_named_url_is_refused_while_the_transfer_plane_is_configured() 
         "https://example.invalid/clip.gif",
         "http://127.0.0.1:1/clip.gif",
         "file:///etc/passwd",
-        "matrix-file://staged/fabricated-identifier",
     ] {
         let response = server
             .call_tool(
@@ -1424,7 +1451,7 @@ async fn a_bare_uri_string_submits_exactly_as_the_object_carrying_it_does() {
     // And a staged reference works in the string form too, which is the whole point:
     // a direct client can now use the transfer plane without an intermediary translating
     // its arguments.
-    let payload = vec![0x5Au8; matrix_server::tools::MAX_INLINE_BYTES * 2];
+    let payload = vec![0x5Au8; 32 * 1024];
     let authorized = server
         .rpc(
             "files/authorizeUpload",
@@ -1499,7 +1526,6 @@ async fn the_string_form_is_no_route_around_the_source_boundary() {
         "https://example.invalid/clip.gif",
         "http://127.0.0.1:1/clip.gif",
         "file:///etc/passwd",
-        "matrix-file://staged/fabricated-identifier",
     ] {
         let response = server
             .call_tool("matrix_submit_asset", serde_json::json!({ "source": uri }))

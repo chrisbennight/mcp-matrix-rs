@@ -38,8 +38,8 @@ pub enum MediaError {
     #[error("decoder produced a truncated frame: {remainder} trailing bytes")]
     TruncatedOutput { remainder: usize },
 
-    #[error("decoder produced no frames")]
-    NoFrames,
+    #[error("decoder produced no frames: {0}")]
+    NoFrames(String),
 
     #[error("decoder failed: {0}")]
     Decoder(String),
@@ -51,7 +51,7 @@ impl MediaError {
             Self::Limit(inner) => inner.code(),
             Self::Frame(inner) => inner.code(),
             Self::TruncatedOutput { .. } => "media_truncated_output",
-            Self::NoFrames => "media_no_frames",
+            Self::NoFrames(_) => "media_no_frames",
             Self::Decoder(_) => "media_decoder_failed",
         }
     }
@@ -125,7 +125,7 @@ fn validated_frame_count(raw_len: usize, params: &NormalizeParams) -> Result<usi
 
     let count = raw_len / frame_len;
     if count == 0 {
-        return Err(MediaError::NoFrames);
+        return Err(MediaError::NoFrames("its output is empty".into()));
     }
 
     let cap = params

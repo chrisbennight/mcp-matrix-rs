@@ -36,9 +36,9 @@ subprocesses. The example Compose file also drops Linux capabilities, prevents p
 gain, uses a read-only root filesystem, and provides only a temporary `/tmp`.
 
 Set deployment-specific memory, CPU, and process limits based on the configured canvas.
-The default decode path permits up to 24 MiB of stored frames while bounding the
+By default the decode path permits up to 24 MiB of stored frames while bounding the
 temporary raw-plus-assembled peak at 48 MiB. The in-memory store retains at most eight
-assets, and each decoder receives a 2 GiB virtual address-space ceiling on Linux. Do not
+assets by default ([settings](configuration.md)), and each decoder receives a 2 GiB virtual address-space ceiling on Linux. Do not
 choose a container memory limit without exercising concurrent decode and playback at the
 configured canvas size.
 
@@ -79,8 +79,8 @@ in, so configuring an `http` origin is the operator asserting it.
 
 The staging directory must be **dedicated to one server instance**, and writable — which
 the read-only root filesystem in the example Compose file does not provide by default.
-Mount a `tmpfs` at a path of its own, sized for `MATRIX_FILE_MAX_STAGED` times the 64 MiB
-source ceiling.
+Mount a `tmpfs` at a path of its own, sized for `MATRIX_FILE_MAX_STAGED` times
+`MATRIX_MAX_SOURCE_MB`.
 
 Do not point it at a shared directory such as the container's `/tmp`. Two instances
 sharing one would discard each other's transfers in progress, and nothing coordinates

@@ -11,6 +11,7 @@ use axum::{
 };
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation, decode, decode_header,
+    errors::ErrorKind,
     jwk::{AlgorithmParameters, Jwk, KeyAlgorithm, KeyOperations, PublicKeyUse},
 };
 use serde::Deserialize;
@@ -266,8 +267,12 @@ impl TokenVerifier {
         let mut result = Err(anyhow!("unknown signing key {:?}", header.kid));
         for (id, key) in &self.keys {
             if header.kid.is_none() || id.is_none() || header.kid == *id {
-                result = decode::<Claims>(token, key, &validation).map_err(Into::into);
-                if result.is_ok() {
+                let attempt = decode::<Claims>(token, key, &validation);
+                // Another key may have signed it. Any other outcome is final.
+                let try_next =
+                    matches!(&attempt, Err(e) if *e.kind() == ErrorKind::InvalidSignature);
+                result = attempt.map_err(Into::into);
+                if !try_next {
                     break;
                 }
             }

@@ -10,6 +10,7 @@ use matrix_frame::{Canvas, FrameSequence, Rate};
 use matrix_playout::{FpsFeedback, Playout, PowerBudget};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -100,20 +101,68 @@ struct AssetStore {
     order: std::collections::VecDeque<String>,
 }
 
-/// Ceiling on resident normalized assets.
-///
-/// Per-ingest limits bound one asset; without an aggregate bound, repeated small
-/// submissions accumulate resident multi-megabyte sequences until available memory is
-/// exhausted. Eight assets at the default per-asset normalized ceiling remains under
-/// 200 MiB before playback and process overhead.
-const MAX_RESIDENT_ASSETS: usize = 8;
+/// Bounds on what callers may ask of this server. Each is a start-up setting.
+#[derive(Debug, Clone, clap::Args)]
+pub struct ServerLimits {
+    /// Assets kept in memory. The oldest is dropped when another one arrives.
+    #[arg(long, env = "MATRIX_MAX_ASSETS", default_value_t = Self::default().max_assets)]
+    pub max_assets: NonZeroU16,
 
-/// How long a submission may wait for a decode slot before being refused.
-///
-/// Each decode is deadline-bounded, so this covers riding out one full decode ahead in
-/// the queue; a longer queue means the server is saturated and the caller should hear
-/// that rather than hold a request slot indefinitely.
-const DECODE_QUEUE_DEADLINE: Duration = Duration::from_secs(45);
+    /// Decodes and text renderings that run at the same time.
+    #[arg(long, env = "MATRIX_MAX_DECODES", default_value_t = Self::default().max_decodes)]
+    pub max_decodes: NonZeroU16,
+
+    /// Requests that may wait for one of those to finish.
+    #[arg(long, env = "MATRIX_MAX_DECODE_WAITERS", default_value_t = Self::default().max_decode_waiters)]
+    pub max_decode_waiters: NonZeroU16,
+
+    /// How long such a request waits before it is refused, in seconds.
+    #[arg(long, env = "MATRIX_DECODE_QUEUE_SECS", default_value_t = Self::default().decode_queue_secs)]
+    pub decode_queue_secs: u32,
+
+    /// Largest media accepted inside a tool argument, in bytes before base64.
+    #[arg(long, env = "MATRIX_MAX_INLINE_BYTES", default_value_t = Self::default().max_inline_bytes)]
+    pub max_inline_bytes: u32,
+
+    /// Longest text, in characters.
+    #[arg(long, env = "MATRIX_MAX_TEXT_CHARS", default_value_t = Self::default().max_text_chars)]
+    pub max_text_chars: u16,
+
+    /// Largest text magnification.
+    #[arg(long, env = "MATRIX_MAX_TEXT_SCALE", default_value_t = Self::default().max_text_scale)]
+    pub max_text_scale: u8,
+
+    /// Most regions in one text layout.
+    #[arg(long, env = "MATRIX_MAX_TEXT_REGIONS", default_value_t = Self::default().max_text_regions)]
+    pub max_text_regions: u16,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        let text = matrix_text::TextLimits::default();
+        let count = |n| NonZeroU16::new(n).expect("not zero");
+        Self {
+            max_assets: count(8),
+            max_decodes: count(2),
+            max_decode_waiters: count(4),
+            decode_queue_secs: 45,
+            max_inline_bytes: 16 * 1024,
+            max_text_chars: text.chars,
+            max_text_scale: text.scale,
+            max_text_regions: text.regions,
+        }
+    }
+}
+
+impl ServerLimits {
+    pub fn text(&self) -> matrix_text::TextLimits {
+        matrix_text::TextLimits {
+            chars: self.max_text_chars,
+            scale: self.max_text_scale,
+            regions: self.max_text_regions,
+        }
+    }
+}
 
 /// Everything that survives a request.
 #[derive(Debug)]
@@ -124,6 +173,7 @@ pub struct Engine {
     /// `Limits::default()` at each call site so an operator's tuning reaches the
     /// decoder; the address-space ceiling has to track the host FFmpeg runs on.
     pub media_limits: matrix_media::Limits,
+    pub limits: ServerLimits,
     wled: WledClient,
     ddp_target: SocketAddr,
     feedback: FpsFeedback,
@@ -141,18 +191,13 @@ pub struct Engine {
     ///
     /// Each decode is individually bounded — deadline, address space, output ceiling —
     /// but nothing in the engine crates limits how many run at once, and each one is a
-    /// subprocess competing with the playout pump for CPU. Two concurrent decodes keep
+    /// subprocess competing with the playout pump for CPU. The default of two keeps
     /// a second caller from waiting on the first without letting a burst of submissions
     /// multiply the per-decode budgets.
     decodes: tokio::sync::Semaphore,
     /// Submissions currently waiting for a decode permit; see `acquire_decode_slot`.
     decode_waiters: AtomicU64,
 }
-
-/// Waiters allowed behind the two decode permits before submissions are refused
-/// outright: enough to absorb a small burst, small enough that a caller's payload never
-/// sits parked behind more than two full decode deadlines.
-const MAX_DECODE_WAITERS: u64 = 4;
 
 /// A random-enough per-process token without a dependency: `RandomState` is seeded from
 /// the platform CSPRNG per instance, and hashing nothing distills that seed to a u64.
@@ -170,21 +215,23 @@ impl Engine {
         wled: WledClient,
         ddp_target: SocketAddr,
     ) -> Arc<Self> {
-        Self::with_media_limits(
+        Self::with_limits(
             canvas,
             target_rate,
             wled,
             ddp_target,
             matrix_media::Limits::default(),
+            ServerLimits::default(),
         )
     }
 
-    pub fn with_media_limits(
+    pub fn with_limits(
         canvas: Canvas,
         target_rate: Rate,
         wled: WledClient,
         ddp_target: SocketAddr,
         media_limits: matrix_media::Limits,
+        limits: ServerLimits,
     ) -> Arc<Self> {
         Arc::new(Self {
             canvas,
@@ -197,8 +244,9 @@ impl Engine {
             playback: Mutex::new(None),
             counter: AtomicU64::new(1),
             instance: instance_token(),
-            decodes: tokio::sync::Semaphore::new(2),
+            decodes: tokio::sync::Semaphore::new(limits.max_decodes.get().into()),
             decode_waiters: AtomicU64::new(0),
+            limits,
         })
     }
 
@@ -227,13 +275,16 @@ impl Engine {
             }
         }
 
-        if self.decode_waiters.fetch_add(1, Ordering::Relaxed) >= MAX_DECODE_WAITERS {
+        if self.decode_waiters.fetch_add(1, Ordering::Relaxed)
+            >= u64::from(self.limits.max_decode_waiters.get())
+        {
             self.decode_waiters.fetch_sub(1, Ordering::Relaxed);
             return Err(EngineError::Busy);
         }
         let _waiting = Waiting(&self.decode_waiters);
 
-        tokio::time::timeout(DECODE_QUEUE_DEADLINE, self.decodes.acquire())
+        let wait = Duration::from_secs(self.limits.decode_queue_secs.into());
+        tokio::time::timeout(wait, self.decodes.acquire())
             .await
             .map_err(|_| EngineError::Busy)?
             .map_err(|_| EngineError::Busy)
@@ -275,7 +326,7 @@ impl Engine {
         // Oldest-first eviction at the ceiling. Playback owns a clone of its sequence,
         // so evicting the asset that happens to be playing cannot rip frames from the
         // pump — its handle simply stops resolving.
-        while store.order.len() >= MAX_RESIDENT_ASSETS {
+        while store.order.len() >= usize::from(self.limits.max_assets.get()) {
             if let Some(oldest) = store.order.pop_front() {
                 store.by_handle.remove(&oldest);
             }
@@ -550,12 +601,13 @@ mod tests {
     #[tokio::test]
     async fn the_asset_store_evicts_oldest_first_at_its_ceiling() {
         let engine = engine();
+        let max_assets = usize::from(engine.limits.max_assets.get());
         let mut handles = Vec::new();
-        for _ in 0..(MAX_RESIDENT_ASSETS + 2) {
+        for _ in 0..(max_assets + 2) {
             handles.push(engine.store_asset(sequence(1), 1, "x".into()).await.handle);
         }
 
-        assert_eq!(engine.asset_count().await, MAX_RESIDENT_ASSETS);
+        assert_eq!(engine.asset_count().await, max_assets);
         assert!(
             engine.asset(&handles[0]).await.is_none(),
             "the oldest asset must be evicted"
@@ -581,7 +633,7 @@ mod tests {
         let _held_a = engine.acquire_decode_slot().await.expect("first permit");
         let _held_b = engine.acquire_decode_slot().await.expect("second permit");
         let mut waiters = Vec::new();
-        for _ in 0..MAX_DECODE_WAITERS {
+        for _ in 0..engine.limits.max_decode_waiters.get() {
             let engine = engine.clone();
             waiters.push(tokio::spawn(async move {
                 let _ = engine.acquire_decode_slot().await;
