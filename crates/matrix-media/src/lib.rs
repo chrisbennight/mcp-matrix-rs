@@ -43,6 +43,13 @@ pub enum MediaError {
 
     #[error("decoder failed: {0}")]
     Decoder(String),
+
+    /// A failure and everything the program wrote to stderr.
+    #[error("{failure}: {output}")]
+    WithOutput {
+        failure: Box<MediaError>,
+        output: String,
+    },
 }
 
 impl MediaError {
@@ -53,6 +60,7 @@ impl MediaError {
             Self::TruncatedOutput { .. } => "media_truncated_output",
             Self::NoFrames(_) => "media_no_frames",
             Self::Decoder(_) => "media_decoder_failed",
+            Self::WithOutput { failure, .. } => failure.code(),
         }
     }
 }

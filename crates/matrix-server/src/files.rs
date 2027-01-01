@@ -51,7 +51,7 @@ const TOKEN_BYTES: usize = 32;
 #[derive(Debug, Error)]
 pub enum FileError {
     #[error(
-        "nothing matches that reference: it was never issued, was already used, or has expired"
+        "nothing matches that reference: it was never issued, is in use, was already used, or has expired"
     )]
     UnknownTicket,
 
@@ -75,11 +75,11 @@ pub enum FileError {
     #[error("the transfer carried {actual} bytes, {declared} were declared")]
     SizeMismatch { actual: u64, declared: u64 },
 
-    #[error("the transfer's digest does not match the declared digest")]
-    DigestMismatch,
+    #[error("the transfer's SHA-256 digest is {actual}, {declared} was declared")]
+    DigestMismatch { actual: String, declared: String },
 
-    #[error("the declared digest is not a SHA-256 value in the documented encoding")]
-    BadDigest,
+    #[error("the declared digest is not a SHA-256 value in the documented encoding: {0}")]
+    BadDigest(String),
 
     #[error("unsupported digest algorithm {0:?}")]
     UnsupportedDigest(String),
@@ -98,8 +98,8 @@ impl FileError {
             Self::TooManyStaged { .. } => "matrix_file_too_many_staged",
             Self::DeclaredTooLarge { .. } => "matrix_file_declared_too_large",
             Self::SizeMismatch { .. } => "matrix_file_size_mismatch",
-            Self::DigestMismatch => "matrix_file_digest_mismatch",
-            Self::BadDigest => "matrix_file_bad_digest",
+            Self::DigestMismatch { .. } => "matrix_file_digest_mismatch",
+            Self::BadDigest(_) => "matrix_file_bad_digest",
             Self::UnsupportedDigest(_) => "matrix_file_unsupported_digest",
             Self::Staging(_) => "matrix_file_staging_failed",
         }
@@ -116,7 +116,7 @@ impl FileError {
             Self::DeclaredTooLarge { .. } | Self::SizeMismatch { .. } => {
                 StatusCode::PAYLOAD_TOO_LARGE
             }
-            Self::DigestMismatch | Self::BadDigest | Self::UnsupportedDigest(_) => {
+            Self::DigestMismatch { .. } | Self::BadDigest(_) | Self::UnsupportedDigest(_) => {
                 StatusCode::BAD_REQUEST
             }
             Self::Staging(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -271,9 +271,20 @@ impl Drop for Ticket {
     /// Once publication has happened the staged source owns that file, so this must not
     /// touch it.
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.partial);
-        if !self.published.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = std::fs::remove_file(&self.final_path);
+        let published = self.published.load(std::sync::atomic::Ordering::Acquire);
+        for path in [
+            Some(&self.partial),
+            (!published).then_some(&self.final_path),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            // An unused authorization has written no file.
+            if let Err(e) = std::fs::remove_file(path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(error = %e, path = %path.display(), "could not remove a transfer's file");
+            }
         }
     }
 }
@@ -315,7 +326,7 @@ impl Drop for Staged {
     /// than silence, since it is the only signal that staging is not reclaiming space.
     fn drop(&mut self) {
         if let Err(e) = std::fs::remove_file(&self.path) {
-            tracing::warn!(error = %e, "could not remove a staged file");
+            tracing::warn!(error = %e, path = %self.path.display(), "could not remove a staged file");
         }
         if let Some(consuming) = &self.consuming {
             consuming.fetch_sub(1, std::sync::atomic::Ordering::Release);
@@ -487,9 +498,7 @@ impl FilePlane {
             None => None,
             Some(digest) => {
                 if !digest.algorithm.eq_ignore_ascii_case("sha-256") {
-                    return Err(FileError::UnsupportedDigest(
-                        digest.algorithm.chars().take(24).collect(),
-                    ));
+                    return Err(FileError::UnsupportedDigest(digest.algorithm.clone()));
                 }
                 Some(decode_digest(&digest.value)?)
             }
@@ -711,7 +720,10 @@ impl FilePlane {
             let actual: [u8; 32] = hasher.finalize().into();
             let matches: bool = subtle::ConstantTimeEq::ct_eq(&actual[..], &expected[..]).into();
             if !matches {
-                return Err(FileError::DigestMismatch);
+                return Err(FileError::DigestMismatch {
+                    actual: base64_url(&actual),
+                    declared: base64_url(&expected),
+                });
             }
         }
 
@@ -830,8 +842,10 @@ fn decode_digest(value: &str) -> Result<[u8; 32], FileError> {
     use base64::Engine as _;
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(value)
-        .map_err(|_| FileError::BadDigest)?;
-    raw.try_into().map_err(|_| FileError::BadDigest)
+        .map_err(|e| FileError::BadDigest(format!("{value:?}: {e}")))?;
+    raw.try_into().map_err(|raw: Vec<u8>| {
+        FileError::BadDigest(format!("{value:?} holds {} bytes, not 32", raw.len()))
+    })
 }
 
 /// Clear anything a previous process left in the staging directory.
@@ -859,11 +873,15 @@ async fn discard_orphans(dir: &Path) -> Result<(), FileError> {
         // one instance, but "should" is not a reason to delete a file we cannot account
         // for: a misconfiguration that shares the path must cost a wasted transfer, not
         // somebody else's data.
-        if is_minted_name(&entry.file_name())
-            && entry.path().is_file()
-            && tokio::fs::remove_file(entry.path()).await.is_ok()
-        {
-            discarded += 1;
+        if is_minted_name(&entry.file_name()) && entry.path().is_file() {
+            match tokio::fs::remove_file(entry.path()).await {
+                Ok(()) => discarded += 1,
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    path = %entry.path().display(),
+                    "could not remove a staged file left by a previous run"
+                ),
+            }
         }
     }
     if discarded > 0 {
@@ -950,16 +968,14 @@ async fn ingest(
     {
         // No body, and deliberately nothing about where the bytes went.
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => {
-            tracing::warn!(code = e.code(), error = %e, "refused a transfer");
-            refusal(&e)
-        }
+        Err(e) => refusal(&e),
     }
 }
 
 /// A refusal: a stable code for programs and the reason for people.
 fn refusal(error: &FileError) -> axum::response::Response {
     use axum::response::IntoResponse as _;
+    tracing::warn!(code = error.code(), %error, "refused a transfer");
     let body = serde_json::json!({ "error": error.code(), "message": error.to_string() });
     (error.http_status(), axum::Json(body)).into_response()
 }

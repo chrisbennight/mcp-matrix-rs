@@ -26,24 +26,27 @@ pub enum EngineError {
     #[error("nothing is playing")]
     NothingPlaying,
 
+    #[error("{requested} is not playing; {playing} is")]
+    OtherPlayback { requested: String, playing: String },
+
     #[error("the panel is unreachable: {0}")]
     Device(String),
 
     #[error("playback failed: {0}")]
     Playback(String),
 
-    #[error("the decode queue is full; retry after current ingests finish")]
-    Busy,
+    #[error("no free decode slot: {0}; retry after current ingests finish")]
+    Busy(String),
 }
 
 impl EngineError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::UnknownAsset(_) => "matrix_unknown_asset",
-            Self::NothingPlaying => "matrix_nothing_playing",
+            Self::NothingPlaying | Self::OtherPlayback { .. } => "matrix_nothing_playing",
             Self::Device(_) => "matrix_device_unreachable",
             Self::Playback(_) => "matrix_playback_failed",
-            Self::Busy => "matrix_busy",
+            Self::Busy(_) => "matrix_busy",
         }
     }
 }
@@ -279,15 +282,18 @@ impl Engine {
             >= u64::from(self.limits.max_decode_waiters.get())
         {
             self.decode_waiters.fetch_sub(1, Ordering::Relaxed);
-            return Err(EngineError::Busy);
+            return Err(EngineError::Busy(format!(
+                "{} requests are already waiting",
+                self.limits.max_decode_waiters
+            )));
         }
         let _waiting = Waiting(&self.decode_waiters);
 
         let wait = Duration::from_secs(self.limits.decode_queue_secs.into());
         tokio::time::timeout(wait, self.decodes.acquire())
             .await
-            .map_err(|_| EngineError::Busy)?
-            .map_err(|_| EngineError::Busy)
+            .map_err(|_| EngineError::Busy(format!("waited {} s", wait.as_secs())))?
+            .map_err(|e| EngineError::Busy(e.to_string()))
     }
 
     fn mint(&self, prefix: &str) -> String {
@@ -466,7 +472,10 @@ impl Engine {
         if let Some(requested) = playback_handle
             && requested != current.handle
         {
-            return Err(EngineError::NothingPlaying);
+            return Err(EngineError::OtherPlayback {
+                requested: requested.to_owned(),
+                playing: current.handle.clone(),
+            });
         }
 
         let stopped = current.handle.clone();
@@ -511,11 +520,20 @@ pub const DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub async fn run_device_poller(engine: Arc<Engine>) {
     let mut ticker = tokio::time::interval(DEVICE_POLL_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // A panel that stays away fails the same way every two seconds.
+    let mut last_error = None;
     loop {
         ticker.tick().await;
-        if let Err(e) = engine.poll_device().await {
-            tracing::debug!(error = %e, "device poll failed");
+        let error = engine.poll_device().await.err().map(|e| e.to_string());
+        match &error {
+            Some(error) if last_error.as_ref() == Some(error) => {
+                tracing::debug!(error, "device poll failed again");
+            }
+            Some(error) => tracing::warn!(error, "device poll failed"),
+            None if last_error.is_some() => tracing::info!("device answers again"),
+            None => {}
         }
+        last_error = error;
     }
 }
 

@@ -253,7 +253,7 @@ pub fn resolve_inline(value: &FileValue, max_bytes: u32) -> Result<ResolvedSourc
     let rest = value.uri.strip_prefix("data:").ok_or_else(|| {
         ToolError::UnsupportedSource(format!(
             "only data: URIs are resolved here, got {:?}",
-            value.uri.chars().take(24).collect::<String>()
+            value.uri
         ))
     })?;
 
@@ -320,6 +320,8 @@ pub struct DeviceReport {
     /// Characters of text visible at once at the default text scale — the pre-render
     /// sizing contract for `matrix_show_text`.
     pub text_visible_chars: usize,
+    /// The panel's whole `/json/info` answer.
+    pub info: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -361,6 +363,7 @@ pub async fn describe_device(engine: &Arc<Engine>) -> Result<DeviceReport, ToolE
         power_ceiling_ma: info.leds.max_power_ma,
         enforces_power_ceiling: info.leds.has_power_ceiling(),
         text_visible_chars: text_visible_chars(engine),
+        info: info.raw,
     })
 }
 
@@ -745,12 +748,10 @@ fn layout_specs(
         .iter()
         .enumerate()
         .map(|(index, region)| {
-            // The refusal names the offending region and echoes a bounded prefix
-            // of the submitted value, never the whole string.
             let color = |value: &str| {
                 layout::parse_color(value).ok_or_else(|| layout::LayoutError::BadColor {
                     region: index,
-                    color: value.chars().take(24).collect(),
+                    color: value.to_owned(),
                 })
             };
             let style = matrix_text::TextStyle {
