@@ -19,7 +19,8 @@ All notable changes to this project are documented in this file. The format foll
 - Errors give their real cause: the text of FFmpeg, ffprobe, WLED and S3, why a
   connection failed, and why an upload reference was refused. The code
   `matrix_file_unauthorized` is replaced by `matrix_file_unknown_ticket`,
-  `matrix_file_bad_credential` and `matrix_file_expired`.
+  `matrix_file_no_credential`, `matrix_file_bad_credential` and
+  `matrix_file_expired`.
 - S3 upload links live as long as `MATRIX_FILE_TTL_SECS` says, up to the seven days that
   S3 allows. They ended after ten minutes before.
 - Every merge to `main` that changes the image publishes it as `sha-<commit>`. Version

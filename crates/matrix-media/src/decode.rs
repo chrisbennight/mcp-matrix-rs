@@ -255,6 +255,22 @@ fn drain_stderr(mut stderr: tokio::process::ChildStderr) -> tokio::task::JoinHan
     })
 }
 
+/// Wait for the decoder's messages, but not past the deadline: a process it left running
+/// can hold stderr open after the decoder itself has exited.
+async fn collect_stderr(
+    mut task: tokio::task::JoinHandle<String>,
+    deadline: tokio::time::Instant,
+) -> String {
+    match tokio::time::timeout_at(deadline, &mut task).await {
+        Ok(Ok(messages)) => messages,
+        Ok(Err(e)) => format!("could not read the decoder's messages: {e}"),
+        Err(_) => {
+            task.abort();
+            "the decoder's messages were still open at the decode deadline".into()
+        }
+    }
+}
+
 /// Path to the decoder binary, overridable for a controlled runtime or test stand-in.
 pub const DEFAULT_FFMPEG_BIN: &str = "ffmpeg";
 
@@ -483,7 +499,7 @@ pub(crate) async fn probe_with_argv(
     // a frame size, leaves the real dimensions unknown — and an unknown dimension is
     // exactly the case the cap exists for. Passing here would delete the limit whenever
     // the source is odd enough to confuse the probe.
-    let detail = stderr_task.await.unwrap_or_default();
+    let detail = collect_stderr(stderr_task, deadline).await;
     if !status.success() {
         return Err(MediaError::Decoder(format!(
             "probe rejected the source: exit {status}: {detail}"
@@ -632,7 +648,7 @@ pub(crate) async fn run_decoder_until(
         .map_err(|_| MediaError::Limit(LimitError::DecodeTimeout(params.limits.decode_timeout)))?
         .map_err(|e| MediaError::Decoder(format!("decoder failed: {e}")))?;
 
-    let detail = stderr_task.await.unwrap_or_default();
+    let detail = collect_stderr(stderr_task, deadline).await;
     if !status.success() {
         return Err(MediaError::Decoder(format!(
             "decoder exited {status}: {detail}"
@@ -1049,6 +1065,29 @@ mod tests {
                 .iter()
                 .all(|&b| b == 7)
         );
+    }
+
+    #[tokio::test]
+    async fn a_process_holding_stderr_open_does_not_outlast_the_deadline() {
+        let params = NormalizeParams {
+            canvas: Canvas::new(2, 2).expect("valid"),
+            ..params()
+        };
+        // The shell exits after one whole frame; its background child keeps stderr open.
+        let script = "sleep 8 </dev/null >/dev/null & head -c 12 /dev/zero";
+        let started = std::time::Instant::now();
+        let sequence = run_decoder_until(
+            &Source::bytes(b""),
+            0,
+            &params,
+            "sh",
+            &["-c".into(), script.into()],
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect("the frame arrived whole");
+        assert_eq!(sequence.len(), 1);
+        assert!(started.elapsed() < Duration::from_secs(6));
     }
 
     /// A scratch file holding `bytes`, removed when the guard drops.
