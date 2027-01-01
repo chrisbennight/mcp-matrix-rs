@@ -14,7 +14,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{ChildStdin, Command};
+use tokio::process::{ChildStderr, ChildStdin, Command};
 
 /// The bytes a decode reads, in a form that can be handed to more than one subprocess.
 ///
@@ -304,6 +304,16 @@ pub(crate) async fn decode_with_argv(
     run_decoder_until(source, source_bytes, params, decoder.0, decoder.1, deadline).await
 }
 
+/// Read the child's messages until it closes them, keeping what the decode memory holds.
+fn drain_stderr(mut stderr: ChildStderr, memory: u64) -> tokio::task::JoinHandle<Vec<u8>> {
+    tokio::spawn(async move {
+        let mut kept = Vec::new();
+        let _ = (&mut stderr).take(memory).read_to_end(&mut kept).await;
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        kept
+    })
+}
+
 /// Read a source's duration, when it reports one.
 ///
 /// Takes its command line rather than deriving it, like [`run_decoder_until`], so the
@@ -331,6 +341,8 @@ pub(crate) async fn probe_with_argv(
 
     let stdin = child.stdin.take().expect("stdin was piped");
     let feeder = source.spawn_feeder(stdin, source_bytes);
+    let stderr = child.stderr.take().expect("stderr was piped");
+    let stderr_task = drain_stderr(stderr, limits.max_normalized_bytes);
 
     // Dropping the wait on timeout kills the child.
     let output = match tokio::time::timeout_at(deadline, child.wait_with_output()).await {
@@ -352,7 +364,7 @@ pub(crate) async fn probe_with_argv(
         return Err(MediaError::Decoder(format!(
             "probe rejected the source: {}: {}",
             output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&stderr_task.await.unwrap_or_default()).trim()
         )));
     }
     Ok(ffmpeg::parse_probe_duration(&String::from_utf8_lossy(
@@ -402,7 +414,7 @@ pub(crate) async fn run_decoder_until(
         .stdout
         .take()
         .ok_or_else(|| MediaError::Decoder("decoder stdout was not piped".into()))?;
-    let mut stderr = child
+    let stderr = child
         .stderr
         .take()
         .ok_or_else(|| MediaError::Decoder("decoder stderr was not piped".into()))?;
@@ -424,11 +436,7 @@ pub(crate) async fn run_decoder_until(
 
     // stderr is drained concurrently, so a chatty decoder cannot wedge on a full pipe
     // while the parent is reading stdout.
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf).await;
-        buf
-    });
+    let stderr_task = drain_stderr(stderr, params.limits.max_normalized_bytes);
 
     let collected = tokio::time::timeout_at(deadline, async {
         // Sized up front to the ceiling plus one read. Growing by extension doubles

@@ -162,7 +162,8 @@ fn mebibytes(value: u64) -> Result<u64> {
 fn media_limits(args: &Args) -> Result<matrix_media::Limits> {
     Ok(matrix_media::Limits {
         max_source_bytes: mebibytes(args.max_source_mb)?,
-        max_normalized_bytes: mebibytes(args.decode_memory_mb)?,
+        // A finished asset has to fit the asset memory.
+        max_normalized_bytes: mebibytes(args.decode_memory_mb.min(args.asset_memory_mb))?,
         decode_timeout: Duration::from_secs(args.decode_timeout_secs),
         decoder_address_space_bytes: mebibytes(args.decoder_address_space_mb)?,
     })

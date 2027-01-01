@@ -104,11 +104,11 @@ pub fn render(
     style: TextStyle,
     frame_budget: u64,
 ) -> Result<FrameSequence, TextError> {
-    let glyphs = validated_glyphs(text, style.scale)?;
+    let chars = validated_chars(text, style.scale)?;
 
     let scale = style.scale as i32;
     let cell = GLYPH_PX as i32 * scale;
-    let text_pixels = glyphs.len() as u64 * cell as u64;
+    let text_pixels = chars as u64 * cell as u64;
     let width = i32::from(canvas.width());
     // Vertical centering leans up when the leftover is odd; the panel's rows are few
     // enough that a consistent choice matters more than which one.
@@ -128,6 +128,7 @@ pub fn render(
         });
     }
 
+    let glyphs = glyph_run(text);
     let text_width = text_pixels as i32;
     let frames: Vec<Frame> = if text_width <= width {
         // A still: centered, one frame. The sequence's rate is irrelevant to a single
@@ -193,7 +194,7 @@ pub(crate) struct Clip {
 /// comparisons per frame no matter how long its text is.
 ///
 /// Preconditions: `style.scale >= 1` (the window arithmetic divides by the cell
-/// size) and a non-empty clip. Both callers route through [`validated_glyphs`] and
+/// size) and a non-empty clip. Both callers route through [`validated_chars`] and
 /// validated rects, which is what makes the divisions and the sign of the window
 /// arithmetic safe.
 pub(crate) fn draw_glyph_run(
@@ -274,17 +275,22 @@ pub(crate) fn glyph_for(ch: char) -> [u8; GLYPH_PX] {
         .unwrap_or_else(|| BASIC_FONTS.get('?').expect("the font covers ASCII"))
 }
 
-/// Validate text and scale, resolving the glyph run.
+/// Validate text and scale, and count the characters.
 ///
-/// The single gate both rasterizers pass through.
-pub(crate) fn validated_glyphs(text: &str, scale: u8) -> Result<Vec<[u8; GLYPH_PX]>, TextError> {
+/// The single gate both rasterizers pass through. The glyphs take several times the
+/// memory of the text, so callers resolve them only after the budget check.
+pub(crate) fn validated_chars(text: &str, scale: u8) -> Result<usize, TextError> {
     if text.is_empty() {
         return Err(TextError::Empty);
     }
     if scale == 0 {
         return Err(TextError::BadScale(scale));
     }
-    Ok(text.chars().map(glyph_for).collect())
+    Ok(text.chars().count())
+}
+
+pub(crate) fn glyph_run(text: &str) -> Vec<[u8; GLYPH_PX]> {
+    text.chars().map(glyph_for).collect()
 }
 
 #[cfg(test)]

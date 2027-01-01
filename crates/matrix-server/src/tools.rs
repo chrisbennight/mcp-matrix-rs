@@ -352,13 +352,21 @@ pub async fn submit_asset(
     ffmpeg_bin: &str,
     ffprobe_bin: &str,
 ) -> Result<AssetReport, ToolError> {
-    // The permit comes before the source is decoded from base64, so waiting submissions
-    // do not hold a second copy. It spans only the decode, not the asset store: it exists
-    // to bound subprocess concurrency.
-    let slot = engine.acquire_decode_slot().await;
+    // An inline source waits before it is decoded from base64, so that waiting
+    // submissions do not hold a second copy. A staged file is claimed before the wait, so
+    // that it cannot expire during it. The slot spans only the decode, not the asset
+    // store: it exists to bound subprocess concurrency.
+    let mut slot = None;
+    if value.uri.starts_with("data:") {
+        slot = Some(engine.acquire_decode_slot().await);
+    }
     // Held across the decode: a staged source owns its file, and dropping it is what
     // removes the bytes. The asset that results says nothing about where they came from.
     let source = resolve_source(value, plane, subject).await?;
+    let slot = match slot {
+        Some(slot) => slot,
+        None => engine.acquire_decode_slot().await,
+    };
 
     let params = NormalizeParams {
         canvas: engine.canvas,

@@ -56,8 +56,9 @@ pub struct Asset {
 }
 
 impl Asset {
-    fn frame_bytes(&self) -> u64 {
-        (self.sequence.len() * self.sequence.canvas().byte_len()) as u64
+    /// Memory the store charges for the asset. The media type comes from the caller.
+    fn held_bytes(&self) -> u64 {
+        (self.sequence.len() * self.sequence.canvas().byte_len() + self.media_type.len()) as u64
     }
 }
 
@@ -112,7 +113,7 @@ impl AssetStore {
         let Some(asset) = self.by_handle.remove(handle) else {
             return false;
         };
-        self.bytes -= asset.frame_bytes();
+        self.bytes -= asset.held_bytes();
         self.order.retain(|h| h != handle);
         true
     }
@@ -259,7 +260,7 @@ impl Engine {
         // Oldest-first eviction when memory runs out. Playback owns a clone of its
         // sequence, so evicting the asset that happens to be playing cannot rip frames
         // from the pump — its handle simply stops resolving.
-        let bytes = asset.frame_bytes();
+        let bytes = asset.held_bytes();
         while store.bytes + bytes > self.asset_memory_bytes
             && let Some(oldest) = store.order.front().cloned()
         {
@@ -539,7 +540,8 @@ mod tests {
             WledClient::new("http://127.0.0.1:1", Duration::from_millis(50)).expect("valid"),
             "127.0.0.1:4048".parse().expect("valid"),
             matrix_media::Limits::default(),
-            canvas().byte_len() as u64 * 10,
+            // Ten frames, and the one-byte media types of the assets.
+            canvas().byte_len() as u64 * 10 + 10,
         );
         let oldest = engine.store_asset(sequence(4), 1, "x".into()).await.handle;
         for _ in 0..6 {

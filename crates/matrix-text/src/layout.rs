@@ -16,7 +16,7 @@
 //! lengths and phases drift against each other, which is what makes a composition
 //! read as independently looping even though it is one bounded sequence.
 
-use crate::{Clip, GLYPH_PX, TextError, TextStyle, draw_glyph_run, validated_glyphs};
+use crate::{Clip, GLYPH_PX, TextError, TextStyle, draw_glyph_run, glyph_run, validated_chars};
 use matrix_frame::{Canvas, Frame, FrameError, FrameSequence, Rate, Rgb};
 use thiserror::Error;
 
@@ -184,6 +184,7 @@ pub fn parse_color(value: &str) -> Option<Rgb> {
 /// A validated region, ready to draw: glyphs resolved, geometry in signed pixels.
 struct Prepared {
     clip: Clip,
+    /// Filled in once the package is within the frame budget.
     glyphs: Vec<[u8; GLYPH_PX]>,
     style: TextStyle,
     kind: PreparedKind,
@@ -268,6 +269,10 @@ pub fn render_layout(
             frames: package_frames,
             budget: frame_budget,
         });
+    }
+
+    for (region, prep) in regions.iter().zip(&mut prepared) {
+        prep.glyphs = glyph_run(&region.text);
     }
 
     // The template carries everything the timeline never changes: region backgrounds
@@ -393,14 +398,14 @@ fn prepare_region(
         return Err(LayoutError::RectOutOfBounds { region: index });
     }
 
-    let glyphs =
-        validated_glyphs(&region.text, region.style.scale).map_err(|source| LayoutError::Text {
+    let chars =
+        validated_chars(&region.text, region.style.scale).map_err(|source| LayoutError::Text {
             region: index,
             source,
         })?;
     let scale = i64::from(region.style.scale);
     let cell = GLYPH_PX as i64 * scale;
-    let text_width = glyphs.len() as i64 * cell;
+    let text_width = chars as i64 * cell;
     let text_height = cell;
 
     let rx = i64::from(rect.x);
@@ -509,7 +514,7 @@ fn prepare_region(
 
     Ok(Prepared {
         clip,
-        glyphs,
+        glyphs: Vec::new(),
         style: region.style,
         kind,
     })
