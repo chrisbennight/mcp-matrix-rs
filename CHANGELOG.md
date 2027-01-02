@@ -16,6 +16,8 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Changed
 
+- With S3 uploads configured, `/mcp` checks callers like `/mcp/agw` and answers 401 without
+  the shared key or a valid signed token. It did not check callers before.
 - Errors give their real cause: the text of FFmpeg, ffprobe, WLED and S3, why a
   connection failed, and why an upload reference was refused. The code
   `matrix_file_unauthorized` is replaced by `matrix_file_unknown_ticket`,

@@ -110,9 +110,12 @@ read and write access. Configure object expiry and upload limits at the store.
 `/mcp/agw` accepts the shared key `MATRIX_AGW_BEARER`. A gateway that uses this key
 removes `X-MCP-Identity` and overwrites `X-Forwarded-User` with one verified user from one issuer.
 Without `X-Forwarded-User` the caller is `shared-key`. An upload belongs to the user and
-sign-in method that prepared it. Keep `/mcp` private. Playback and stored assets remain shared.
+sign-in method that prepared it. Playback and stored assets remain shared.
 
-To also accept a signed RS256 token on `/mcp/agw`, set `MATRIX_AUTHENTIK_ISSUER`,
+`/mcp` then accepts the same callers, and answers 401 with the reason to every other one. It
+does not offer these uploads. Without `MATRIX_S3_ENDPOINT`, `/mcp` does not check callers.
+
+To also accept a signed RS256 token on both, set `MATRIX_AUTHENTIK_ISSUER`,
 `MATRIX_AUTHENTIK_JWKS_URL`, `MATRIX_AUTHENTIK_AUDIENCE` and `MATRIX_AUTHENTIK_ACTOR`.
 They specify the token's `iss`, the address of the issuer's public keys, its `aud` and
 its `act.sub`. The log records the user (`sub`) and the calling program (`act.act.sub`).
@@ -172,5 +175,4 @@ it, so mount a `tmpfs` or a volume of its own when the plane is enabled; see
 `MATRIX_FILE_MAX_STAGED` bounds outstanding authorizations and staged transfers together,
 and `MATRIX_FILE_TTL_SECS` bounds how long either survives unused. Both exist so a caller
 that authorizes transfers it never completes cannot accumulate disk; a sweeper collects
-what expires. Neither is a rate limit, and this server still has no client
-authentication — the operator owns that boundary.
+what expires. Neither is a rate limit or client authentication.

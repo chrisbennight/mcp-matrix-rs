@@ -80,5 +80,6 @@ synchronous until a consumer needs those protocol features.
 
 - WLED configuration writes and device reboot. Native WLED effects survive as ambient
   configuration, not as a rendering path.
-- Application-layer client authentication. Operators provide the authorization boundary.
+- Client authentication beyond the shared key and signed tokens of the S3 uploads. Without
+  them, operators provide the authorization boundary.
 - Production deployment configuration. This repository provides only portable examples.

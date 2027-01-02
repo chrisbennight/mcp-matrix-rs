@@ -418,7 +418,7 @@ async fn s3_submission_requires_the_issuing_subject_and_verified_bytes() -> anyh
     );
     let scratch = std::env::temp_dir().join(format!("matrix-s3-{}", std::process::id()));
     std::fs::create_dir_all(&scratch)?;
-    let server = WireServer::serve(matrix_server::router(
+    let mut server = WireServer::serve(matrix_server::router(
         engine,
         stand_in_binaries(&scratch),
         vec!["127.0.0.1".into()],
@@ -444,16 +444,16 @@ async fn s3_submission_requires_the_issuing_subject_and_verified_bytes() -> anyh
     };
     let a = gateway("a");
     let b = gateway("b");
-    assert_eq!(
-        server
-            .client
-            .post(format!("{}/mcp/agw", server.base))
-            .bearer_auth("wrong")
-            .send()
-            .await?
-            .status(),
-        401
-    );
+    for path in ["/mcp", "/mcp/", "/mcp/agw"] {
+        let request = || server.client.post(format!("{}{path}", server.base));
+        for refused in [request(), request().bearer_auth("wrong")] {
+            assert_eq!(refused.send().await?.status(), 401, "{path}");
+        }
+    }
+    let health = server.client.get(format!("{}/healthz", server.base));
+    assert_eq!(health.send().await?.status(), 200);
+    // The same shared key on `/mcp`, where uploads to the bucket are not offered.
+    server.client = gateway("a").client;
     for (client, enabled) in [(&server, false), (&a, true)] {
         let list = client.rpc("tools/list", None, json!({})).await;
         assert_eq!(

@@ -1,7 +1,8 @@
 //! MCP server for the matrix render engine.
 //!
 //! Protocol `2026-07-28`, served over Streamable HTTP or, for a spawning client, over
-//! stdio. All callers share engine state. Only the optional S3 route verifies a gateway.
+//! stdio. All callers share engine state. HTTP callers are checked once the shared key is
+//! configured.
 
 pub mod files;
 pub mod identity;
@@ -55,20 +56,20 @@ pub fn router(
         )
     };
 
-    let mut app = axum::Router::new()
-        .route("/healthz", axum::routing::get(|| async { "ok" }))
+    let mut mcp = axum::Router::new()
         .route_service("/mcp", service_for(None))
         .route_service("/mcp/", service_for(None));
     if let Some(storage) = storage {
-        app = app.merge(
-            axum::Router::new()
-                .route_service("/mcp/agw", service_for(Some(storage.clone())))
-                .layer(axum::middleware::from_fn_with_state(
-                    storage,
-                    identity::authenticate,
-                )),
-        );
+        mcp = mcp
+            .route_service("/mcp/agw", service_for(Some(storage.clone())))
+            .layer(axum::middleware::from_fn_with_state(
+                storage,
+                identity::authenticate,
+            ));
     }
+    let mut app = axum::Router::new()
+        .route("/healthz", axum::routing::get(|| async { "ok" }))
+        .merge(mcp);
 
     // The ingest route rides the same listener as `/mcp` deliberately. A trusted
     // intermediary reuses the addresses it pinned for the MCP endpoint only when the
