@@ -62,16 +62,9 @@ impl Storage {
             secret_access_key: String,
         }
         let keys: Credentials = serde_json::from_str(&setting("MATRIX_S3_CREDENTIALS_JSON")?)
-            // The parser's own message can quote the value, which is a credential.
-            .map_err(|e| {
-                anyhow!(
-                    "MATRIX_S3_CREDENTIALS_JSON is not an object with accessKeyId and \
-                     secretAccessKey: {:?} error at line {}, column {}",
-                    e.classify(),
-                    e.line(),
-                    e.column()
-                )
-            })?;
+            .context(
+                "MATRIX_S3_CREDENTIALS_JSON is not an object with accessKeyId and secretAccessKey",
+            )?;
         for (name, value) in [
             ("accessKeyId", &keys.access_key_id),
             ("secretAccessKey", &keys.secret_access_key),
