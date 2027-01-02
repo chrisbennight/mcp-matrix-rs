@@ -26,11 +26,12 @@ pub enum WledError {
         body: String,
     },
 
-    #[error("could not decode the response from {url}: {}", with_causes(source))]
+    #[error("could not decode the response from {url}: {source}: {body}")]
     Decode {
         url: String,
+        body: String,
         #[source]
-        source: reqwest::Error,
+        source: serde_json::Error,
     },
 
     #[error("base URL {0:?} is not usable")]
@@ -128,6 +129,10 @@ pub struct DeviceInfo {
 
     #[serde(default)]
     pub uptime: u64,
+
+    /// The whole answer, as the device sent it.
+    #[serde(skip)]
+    pub raw: serde_json::Value,
 }
 
 /// Partial update for `POST /json/state`.
@@ -235,10 +240,20 @@ impl WledClient {
 
         let response = accepted(url.clone(), response).await?;
 
-        response
-            .json::<DeviceInfo>()
+        let body = response
+            .text()
             .await
-            .map_err(|source| WledError::Decode { url, source })
+            .map_err(|source| WledError::Transport {
+                operation: "GET",
+                url: url.clone(),
+                source,
+            })?;
+        let decoded = serde_json::from_str::<DeviceInfo>(&body)
+            .and_then(|info| Ok((info, serde_json::from_str(&body)?)));
+        match decoded {
+            Ok((info, raw)) => Ok(DeviceInfo { raw, ..info }),
+            Err(source) => Err(WledError::Decode { url, body, source }),
+        }
     }
 
     /// Apply a partial state update.
@@ -362,6 +377,10 @@ mod tests {
 
         assert_eq!(info.name, "Apollo LED Matrix");
         assert_eq!(info.version, "0.16.0");
+        assert_eq!(
+            info.raw,
+            serde_json::from_str::<serde_json::Value>(M1_INFO).expect("json")
+        );
         assert_eq!(info.leds.count, 4096);
         assert_eq!(info.leds.fps, 23);
         assert_eq!(
@@ -396,6 +415,14 @@ mod tests {
             err.to_string().ends_with(r#"HTTP 500: {"error":9}"#),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_info_is_shown_whole() {
+        let panel = FakePanel::start("<html>restarting</html>", "200 OK");
+        let err = client_for(&panel).info().await.expect_err("not JSON");
+        assert_eq!(err.code(), "wled_decode_failed");
+        assert!(err.to_string().contains("<html>restarting</html>"), "{err}");
     }
 
     #[tokio::test]

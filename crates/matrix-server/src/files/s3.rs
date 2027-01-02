@@ -39,7 +39,7 @@ impl Subject {
 
 impl Storage {
     pub async fn configure() -> anyhow::Result<Option<Arc<Self>>> {
-        use anyhow::{anyhow, ensure};
+        use anyhow::{Context as _, anyhow, ensure};
         let Some(endpoint) = std::env::var_os("MATRIX_S3_ENDPOINT") else {
             return Ok(None);
         };
@@ -62,16 +62,9 @@ impl Storage {
             secret_access_key: String,
         }
         let keys: Credentials = serde_json::from_str(&setting("MATRIX_S3_CREDENTIALS_JSON")?)
-            // The parser's own message can quote the value, which is a credential.
-            .map_err(|e| {
-                anyhow!(
-                    "MATRIX_S3_CREDENTIALS_JSON is not an object with accessKeyId and \
-                     secretAccessKey: {:?} error at line {}, column {}",
-                    e.classify(),
-                    e.line(),
-                    e.column()
-                )
-            })?;
+            .context(
+                "MATRIX_S3_CREDENTIALS_JSON is not an object with accessKeyId and secretAccessKey",
+            )?;
         for (name, value) in [
             ("accessKeyId", &keys.access_key_id),
             ("secretAccessKey", &keys.secret_access_key),
@@ -89,7 +82,7 @@ impl Storage {
             .with_secret_access_key(keys.secret_access_key)
             .with_virtual_hosted_style_request(false)
             .build()
-            .map_err(|e| anyhow!("invalid S3 configuration: {e}"))?;
+            .context("invalid S3 configuration")?;
         let auth = CallerAuth::new(bearer, SignedTokenSettings::from_env()?).await?;
         Ok(Some(Self::new(client, bucket, auth)))
     }
@@ -114,12 +107,15 @@ impl Storage {
                 .iter()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         {
-            return Err(FileError::BadDigest);
+            return Err(FileError::BadDigest(format!(
+                "{:?} is not 64 lowercase hexadecimal digits",
+                upload.sha256
+            )));
         }
         let mut digest = [0u8; 32];
         for (index, byte) in digest.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&upload.sha256[index * 2..index * 2 + 2], 16)
-                .map_err(|_| FileError::BadDigest)?;
+                .map_err(|e| FileError::BadDigest(format!("{:?}: {e}", upload.sha256)))?;
         }
         let params = AuthorizeUploadParams {
             size: Some(upload.size),
@@ -158,7 +154,10 @@ impl Storage {
             .map_err(|e| {
                 // No grant was issued. Retire the unused ticket unless it already expired.
                 drop(plane.claim(&id, authority));
-                FileError::Staging(format!("could not sign the S3 upload: {e}"))
+                FileError::Staging(format!(
+                    "could not sign the S3 upload: {:#}",
+                    anyhow::Error::from(e)
+                ))
             })?;
         Ok((id, url.into(), ttl))
     }
@@ -244,6 +243,7 @@ impl Storage {
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         use rmcp::model::{CallToolResult, InputRequiredResult, MetaObject};
         let invalid = |reason: String| {
+            tracing::warn!(reason, "refused an upload request");
             rmcp::ErrorData::invalid_params(format!("Invalid upload: {reason}"), None)
         };
         let mut args = Value::Object(request.arguments.unwrap_or_default());
@@ -284,10 +284,16 @@ impl Storage {
                     | FileError::BadCredential
                     | FileError::Expired),
                 ) => Err(invalid(format!("requestState: {error}"))),
-                Err(error) => Ok(CallToolResult::error(vec![rmcp::model::ContentBlock::text(
-                    format!("{}: {error}", error.code()),
-                )])
-                .into()),
+                Err(error) => {
+                    tracing::warn!(code = error.code(), %error, "an upload failed");
+                    Ok(
+                        CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
+                            "{}: {error}",
+                            error.code()
+                        ))])
+                        .into(),
+                    )
+                }
             };
         }
         let params = AuthorizeUploadParams {

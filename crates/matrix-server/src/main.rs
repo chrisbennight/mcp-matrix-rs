@@ -170,32 +170,40 @@ fn media_limits(args: &Args) -> Result<matrix_media::Limits> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    use tracing_subscriber::EnvFilter;
+    let (filter, invalid_filter) = match std::env::var(EnvFilter::DEFAULT_ENV) {
+        Ok(value) => match EnvFilter::try_new(&value) {
+            Ok(filter) => (filter, None),
+            Err(error) => ("info".into(), Some(format!("{value:?}: {error}"))),
+        },
+        Err(std::env::VarError::NotPresent) => ("info".into(), None),
+        Err(error) => ("info".into(), Some(error.to_string())),
+    };
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "matrix_server=info,rmcp=warn".into()),
-        )
+        .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
+    if let Some(error) = invalid_filter {
+        tracing::error!(error, "RUST_LOG is invalid; using info");
+    }
 
     let args = Args::parse();
 
     if args.healthcheck {
         let port = args.listen.port();
         let url = format!("http://127.0.0.1:{port}/healthz");
-        let ok = reqwest::Client::builder()
+        let response = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))
-            .build()
-            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .build()?
             .get(&url)
             .send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false);
-        if ok {
-            return Ok(());
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await?;
+            anyhow::bail!("{url} returned HTTP {status}: {body}");
         }
-        std::process::exit(1);
+        return Ok(());
     }
 
     let canvas = Canvas::new(args.width, args.height)

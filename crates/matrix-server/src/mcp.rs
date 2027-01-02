@@ -129,6 +129,7 @@ pub struct PowerParams {
 const DOMAIN_REFUSAL: rmcp::model::ErrorCode = rmcp::model::ErrorCode(-32050);
 
 fn fail(error: impl std::fmt::Display, code: &str) -> McpError {
+    tracing::warn!(code, %error, "request failed");
     McpError::new(
         DOMAIN_REFUSAL,
         format!("{code}: {error}"),

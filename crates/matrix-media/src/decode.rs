@@ -14,7 +14,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{ChildStdin, Command};
+use tokio::process::{Child, ChildStdin, Command};
 
 /// The bytes a decode reads, in a form that can be handed to more than one subprocess.
 ///
@@ -234,32 +234,66 @@ fn strip_environment(command: &mut Command) {
 }
 
 /// Read what a child says, to the end, because it blocks on a pipe that nobody empties.
-/// The first and last 4 KiB are kept: the first error and the reason it stopped. A
-/// mark shows where the rest was.
+/// Text beyond the decode memory setting `limit` is counted and its size is reported.
 ///
 /// Reading stops at the deadline and keeps what arrived: a process the decoder left
 /// running can hold stderr open after the decoder itself has exited.
 fn drain_stderr(
     mut stderr: tokio::process::ChildStderr,
     deadline: tokio::time::Instant,
+    limit: u64,
 ) -> tokio::task::JoinHandle<String> {
     tokio::spawn(async move {
         let mut kept = Vec::new();
         let mut chunk = [0u8; 4096];
-        let mut cut = false;
-        while let Ok(Ok(n @ 1..)) = tokio::time::timeout_at(deadline, stderr.read(&mut chunk)).await
-        {
-            kept.extend_from_slice(&chunk[..n]);
-            if kept.len() > 8192 {
-                kept.drain(4096..kept.len() - 4096);
-                cut = true;
+        let mut left_out = 0;
+        let stopped = loop {
+            match tokio::time::timeout_at(deadline, stderr.read(&mut chunk)).await {
+                Ok(Ok(0)) | Err(_) => break None,
+                Ok(Ok(n)) => {
+                    let room = usize::try_from(limit)
+                        .unwrap_or(usize::MAX)
+                        .saturating_sub(kept.len());
+                    kept.extend_from_slice(&chunk[..n.min(room)]);
+                    left_out += n.saturating_sub(room);
+                }
+                Ok(Err(e)) => break Some(e),
             }
+        };
+        let mut output = String::from_utf8_lossy(&kept).trim().to_owned();
+        if left_out > 0 {
+            output.push_str(&format!(
+                "\n[{left_out} more bytes exceed the decode memory setting of {limit} bytes]"
+            ));
         }
-        if cut {
-            kept.splice(4096..4096, *b"\n[...]\n");
+        if let Some(e) = stopped {
+            output.push_str(&format!("\n[reading stderr failed: {e}]"));
         }
-        String::from_utf8_lossy(&kept).trim().to_owned()
+        output
     })
+}
+
+/// Add what the program wrote to stderr to its failure, or log it after a success.
+async fn with_output<T>(
+    result: Result<T, MediaError>,
+    stderr: tokio::task::JoinHandle<String>,
+) -> Result<T, MediaError> {
+    let output = stderr
+        .await
+        .unwrap_or_else(|e| format!("reading stderr failed: {e}"));
+    if output.is_empty() {
+        return result;
+    }
+    match result {
+        Ok(value) => {
+            tracing::warn!(output, "the program reported errors and succeeded");
+            Ok(value)
+        }
+        Err(failure) => Err(MediaError::WithOutput {
+            failure: Box::new(failure),
+            output,
+        }),
+    }
 }
 
 /// Path to the decoder binary, overridable for a controlled runtime or test stand-in.
@@ -422,9 +456,28 @@ pub(crate) async fn probe_with_argv(
         .spawn()
         .map_err(|e| MediaError::Decoder(format!("could not spawn {bin}: {e}")))?;
 
+    let stderr = drain_stderr(
+        child.stderr.take().expect("stderr was piped"),
+        deadline,
+        limits.max_normalized_bytes,
+    );
+    with_output(
+        read_probe(child, source, source_bytes, limits, deadline).await,
+        stderr,
+    )
+    .await
+}
+
+/// Feed a running probe and read its answer.
+async fn read_probe(
+    mut child: Child,
+    source: &Source,
+    source_bytes: u64,
+    limits: &Limits,
+    deadline: tokio::time::Instant,
+) -> Result<Probed, MediaError> {
     let stdin = child.stdin.take().expect("stdin was piped");
     let mut stdout = child.stdout.take().expect("stdout was piped");
-    let stderr_task = drain_stderr(child.stderr.take().expect("stderr was piped"), deadline);
     let feeder = source.spawn_feeder(stdin, source_bytes);
 
     // The probe answers two questions — frame size and duration — in a few dozen
@@ -446,9 +499,10 @@ pub(crate) async fn probe_with_argv(
             }
             raw.extend_from_slice(&chunk[..n]);
             if raw.len() > PROBE_OUTPUT_CEILING {
-                return Err(MediaError::Decoder(
-                    "probe produced more output than its questions can answer".into(),
-                ));
+                return Err(MediaError::Decoder(format!(
+                    "probe produced more output than its questions can answer, starting with: {}",
+                    String::from_utf8_lossy(&raw)
+                )));
             }
         }
         Ok(raw)
@@ -490,17 +544,16 @@ pub(crate) async fn probe_with_argv(
     // a frame size, leaves the real dimensions unknown — and an unknown dimension is
     // exactly the case the cap exists for. Passing here would delete the limit whenever
     // the source is odd enough to confuse the probe.
-    let detail = stderr_task.await.unwrap_or_default();
     if !status.success() {
         return Err(MediaError::Decoder(format!(
-            "probe rejected the source: exit {status}: {detail}"
+            "probe rejected the source: {status}"
         )));
     }
 
     let raw = String::from_utf8_lossy(&stdout_bytes);
     let (width, height) = ffmpeg::parse_probe_dimensions(&raw).ok_or_else(|| {
         MediaError::Decoder(format!(
-            "probe did not report a frame size for the source: {detail}"
+            "probe did not report a frame size for the source, its output: {raw:?}"
         ))
     })?;
 
@@ -543,6 +596,28 @@ pub(crate) async fn run_decoder_until(
         .spawn()
         .map_err(|e| MediaError::Decoder(format!("could not spawn {bin}: {e}")))?;
 
+    // stderr is drained concurrently, so a chatty decoder cannot wedge on a full pipe
+    // while the parent is reading stdout.
+    let stderr = drain_stderr(
+        child.stderr.take().expect("stderr was piped"),
+        deadline,
+        params.limits.max_normalized_bytes,
+    );
+    with_output(
+        read_frames(child, source, source_bytes, params, deadline).await,
+        stderr,
+    )
+    .await
+}
+
+/// Feed a running decoder and collect its frames.
+async fn read_frames(
+    mut child: Child,
+    source: &Source,
+    source_bytes: u64,
+    params: &NormalizeParams,
+    deadline: tokio::time::Instant,
+) -> Result<FrameSequence, MediaError> {
     let stdin = child
         .stdin
         .take()
@@ -557,10 +632,6 @@ pub(crate) async fn run_decoder_until(
         .stdout
         .take()
         .ok_or_else(|| MediaError::Decoder("decoder stdout was not piped".into()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| MediaError::Decoder("decoder stderr was not piped".into()))?;
 
     // Hard ceiling on what the parent will hold. Accumulating the child's whole output
     // and checking the frame count afterwards makes the cap unenforceable: a decoder
@@ -578,10 +649,6 @@ pub(crate) async fn run_decoder_until(
         }));
     }
     let ceiling = cap.saturating_add(1).saturating_mul(frame_bytes as u64);
-
-    // stderr is drained concurrently, so a chatty decoder cannot wedge on a full pipe
-    // while the parent is reading stdout.
-    let stderr_task = drain_stderr(stderr, deadline);
 
     let collected = tokio::time::timeout_at(deadline, async {
         // Sized up front to the ceiling plus one read. Growing by extension doubles
@@ -639,14 +706,8 @@ pub(crate) async fn run_decoder_until(
         .map_err(|_| MediaError::Limit(LimitError::DecodeTimeout(params.limits.decode_timeout)))?
         .map_err(|e| MediaError::Decoder(format!("decoder failed: {e}")))?;
 
-    let detail = stderr_task.await.unwrap_or_default();
     if !status.success() {
-        return Err(MediaError::Decoder(format!(
-            "decoder exited {status}: {detail}"
-        )));
-    }
-    if raw.is_empty() && !detail.is_empty() {
-        return Err(MediaError::NoFrames(detail));
+        return Err(MediaError::Decoder(format!("decoder exited {status}")));
     }
 
     // FFmpeg was asked for one frame beyond the cap. Receiving it means the source ran
@@ -1075,6 +1136,27 @@ mod tests {
         .expect_err("nonzero exit");
         assert!(err.to_string().contains("broken header"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(6));
+    }
+
+    #[tokio::test]
+    async fn a_failure_carries_everything_the_decoder_wrote() {
+        // 20,000 numbered lines are more than any pipe buffer holds.
+        let script = "seq 20000 >&2; sleep 8";
+        let err = run_decoder_until(
+            &Source::bytes(b""),
+            0,
+            &params(),
+            "sh",
+            &["-c".into(), script.into()],
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect_err("past the deadline");
+        assert_eq!(err.code(), "media_decode_timeout");
+        let text = err.to_string();
+        for line in ["\n2\n", "\n10000\n", "\n20000"] {
+            assert!(text.contains(line), "{line:?} is missing");
+        }
     }
 
     /// A scratch file holding `bytes`, removed when the guard drops.

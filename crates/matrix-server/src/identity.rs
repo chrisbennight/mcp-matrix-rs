@@ -98,7 +98,7 @@ impl CallerAuth {
                     && user.trim() == user
                     && user.len() <= 512
                     && !user.contains(',')),
-                "X-Forwarded-User is not one user name of at most 512 characters"
+                "X-Forwarded-User {user:?} is not one user name of at most 512 characters"
             );
             return Ok(Caller {
                 user: user.map(Into::into),
@@ -255,7 +255,11 @@ impl TokenVerifier {
     /// and outermost actor, or that has expired.
     fn verify(&self, token: &str) -> anyhow::Result<Claims> {
         let header = decode_header(token)?;
-        ensure!(header.alg == Algorithm::RS256, "the algorithm is not RS256");
+        ensure!(
+            header.alg == Algorithm::RS256,
+            "the algorithm is {:?}, not RS256",
+            header.alg
+        );
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&[&self.settings.issuer]);
         validation.set_audience(&[&self.settings.audience]);
@@ -278,7 +282,12 @@ impl TokenVerifier {
             }
         }
         let claims = result?.claims;
-        ensure!(claims.act.sub == self.settings.actor, "wrong actor");
+        ensure!(
+            claims.act.sub == self.settings.actor,
+            "the actor is {:?}, not {:?}",
+            claims.act.sub,
+            self.settings.actor
+        );
         ensure!(!claims.sub.trim().is_empty(), "the token names no user");
         Ok(claims)
     }
@@ -391,7 +400,10 @@ mod tests {
         }
         for (token, reason) in [
             (signed_token(json!({"aud":"agw-other"})), "InvalidAudience"),
-            (signed_token(json!({"act":{"sub":"other"}})), "wrong actor"),
+            (
+                signed_token(json!({"act":{"sub":"other"}})),
+                r#"the actor is "other", not "gateway""#,
+            ),
             (signed_token(json!({"exp":1})), "ExpiredSignature"),
             ("wrong".to_owned(), "InvalidToken"),
         ] {
