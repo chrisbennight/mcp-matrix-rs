@@ -5,7 +5,9 @@ the MCP endpoint as a trusted administrative surface.
 
 ## Trust boundary
 
-The application does not authenticate clients and does not implement tenant isolation.
+The application does not authenticate clients unless
+[S3 uploads](configuration.md#s3-uploads), which need a shared key, are configured. It
+does not implement tenant isolation.
 All clients share the resident asset store and current playback; any client that can
 call the tools can replace or stop what another client started, change brightness, or
 turn the panel on and off. The Host-header allowlist prevents DNS rebinding but does not
@@ -105,8 +107,8 @@ in them.
 
 Transfer authority is single-use, expiring, and minted from the platform CSPRNG. It
 travels in a request header rather than the descriptor URL so it stays out of proxy
-access logs. It is transfer authority, not identity: this server still has no client
-authentication, and the operator still owns that boundary.
+access logs. It is transfer authority, not identity: unless S3 uploads are
+configured, this server has no client authentication, and the operator owns that boundary.
 
 ## Network requirements
 

@@ -109,7 +109,7 @@ This server never fetches a destination a caller named.
 
 This is an early release, verified on one panel model, and maintained as a personal project. Review [PLAN.md](PLAN.md) before depending on behaviour that is not in a tagged release.
 
-Deliberate non-goals: the server does not authenticate clients (operators own that boundary), does not fetch caller-supplied URLs, and does not claim support for panels beyond the verified hardware. The reasoning is recorded in [DECISIONS.md](DECISIONS.md).
+Deliberate non-goals: the server does not authenticate clients by default (operators own that boundary; an optional [shared key or signed token](docs/configuration.md#s3-uploads) comes with S3 uploads), does not fetch caller-supplied URLs, and does not claim support for panels beyond the verified hardware. The reasoning is recorded in [DECISIONS.md](DECISIONS.md).
 
 ## Quick start
 
